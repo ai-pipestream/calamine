@@ -13,6 +13,8 @@ use std::collections::HashSet;
 use std::io::{BufReader, Cursor};
 use std::io::{Read, Seek};
 use std::str::FromStr;
+#[cfg(feature = "picture")]
+use std::sync::Arc;
 
 use cfb::CompoundFile;
 use log::warn;
@@ -309,9 +311,9 @@ pub struct Xlsx<RS> {
     metadata: Metadata,
     /// Workbook document properties, parsed lazily on first access.
     workbook_properties: Option<Box<WorkbookProperties>>,
-    /// Pictures
+    /// Pictures: anchor metadata over image bytes shared between anchors
     #[cfg(feature = "picture")]
-    pictures: Option<Vec<Picture>>,
+    pictures: Option<Vec<AnchoredPicture>>,
     /// Merged Regions: Name, Sheet, Merged Dimensions
     merged_regions: Option<Vec<(String, String, Dimensions)>>,
     /// Reader options
@@ -964,14 +966,14 @@ impl<RS: Read + Seek> Xlsx<RS> {
             let norm = normalize_zip_path(zfile.name_raw());
             let mut buf: Vec<u8> = Vec::new();
             zfile.read_to_end(&mut buf)?;
-            media.insert(norm, (ext.to_string(), buf));
+            media.insert(norm, (ext.to_string(), buf.into()));
         }
 
         if media.is_empty() {
             return Ok(());
         }
 
-        let mut pics: Vec<Picture> = Vec::new();
+        let mut pics: Vec<AnchoredPicture> = Vec::new();
 
         // Track which media paths we've already assigned to an anchor.
         let mut seen: HashSet<Vec<u8>> = HashSet::new();
@@ -1119,7 +1121,7 @@ impl<RS: Read + Seek> Xlsx<RS> {
                                         if let Some(mp) = rid_to_media.get(&current_rid) {
                                             if let Some((ext, data)) = media.get(mp) {
                                                 seen.insert(mp.clone());
-                                                pics.push(Picture {
+                                                pics.push(AnchoredPicture {
                                                     extension: ext.clone(),
                                                     data: data.clone(),
                                                     sheet_name: sheet_name.clone(),
@@ -1161,7 +1163,7 @@ impl<RS: Read + Seek> Xlsx<RS> {
         // Parse any media not matched to an anchor and add with an empty position.
         for (path, (ext, data)) in &media {
             if !seen.contains(path) {
-                pics.push(Picture {
+                pics.push(AnchoredPicture {
                     extension: ext.clone(),
                     data: data.clone(),
                     sheet_name: String::new(),
@@ -1184,7 +1186,7 @@ impl<RS: Read + Seek> Xlsx<RS> {
         &mut self,
         media: &MediaMap,
         seen: &mut HashSet<Vec<u8>>,
-        pics: &mut Vec<Picture>,
+        pics: &mut Vec<AnchoredPicture>,
     ) -> Result<(), XlsxError> {
         // Get rId -> normalized media path from richValueRel.xml.rels.
         let mut rid_to_media: HashMap<String, Vec<u8>> = HashMap::new();
@@ -1343,7 +1345,7 @@ impl<RS: Read + Seek> Xlsx<RS> {
                                         if let Some((ext, data)) = media.get(media_path) {
                                             let col = r.map_or(0, col_from_cell_ref);
                                             seen.insert(media_path.clone());
-                                            pics.push(Picture {
+                                            pics.push(AnchoredPicture {
                                                 extension: ext.clone(),
                                                 data: data.clone(),
                                                 sheet_name: sheet_name.clone(),
@@ -2947,14 +2949,30 @@ impl<RS: Read + Seek> Reader<RS> for Xlsx<RS> {
     fn pictures(&self) -> Option<Vec<(String, Vec<u8>)>> {
         self.pictures.as_ref().map(|pics| {
             pics.iter()
-                .map(|p| (p.extension.clone(), p.data.clone()))
+                .map(|p| (p.extension.clone(), p.data.to_vec()))
                 .collect()
         })
     }
 
     #[cfg(feature = "picture")]
     fn pictures_with_metadata(&self) -> Vec<Picture> {
-        self.pictures.as_deref().unwrap_or(&[]).to_vec()
+        self.pictures
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(AnchoredPicture::to_picture)
+            .collect()
+    }
+
+    #[cfg(feature = "picture")]
+    fn pictures_iter(&self) -> Box<dyn Iterator<Item = Picture> + '_> {
+        Box::new(
+            self.pictures
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(AnchoredPicture::to_picture),
+        )
     }
 }
 
@@ -3084,9 +3102,44 @@ fn col_from_cell_ref(cell_ref: &str) -> u32 {
 }
 
 // The pictures in the `xl/media` folder are keyed by their normalized zip entry
-// name, with the file extension and the image data.
+// name, with the file extension and the image data. The data is shared, so an
+// image anchored many times is held once however many anchors embed it.
 #[cfg(feature = "picture")]
-type MediaMap = HashMap<Vec<u8>, (String, Vec<u8>)>;
+type MediaMap = HashMap<Vec<u8>, (String, Arc<[u8]>)>;
+
+/// One picture as the reader holds it: an anchor's metadata over image bytes
+/// shared with every other anchor that embeds the same media.
+///
+/// A drawing may anchor one image any number of times, and rich-data cells
+/// may reference it from every cell of a sheet, each a few bytes of XML. If
+/// every anchor owned a copy, a small image referenced a million times would
+/// be a million copies, allocated while the workbook is still being opened.
+/// Shared, the open costs each distinct image once; a copy is made only when
+/// a caller asks for a [`Picture`].
+#[cfg(feature = "picture")]
+#[derive(Debug, Clone)]
+struct AnchoredPicture {
+    row: u32,
+    col: u32,
+    sheet_name: String,
+    extension: String,
+    data: Arc<[u8]>,
+    name: String,
+}
+
+#[cfg(feature = "picture")]
+impl AnchoredPicture {
+    fn to_picture(&self) -> Picture {
+        Picture {
+            row: self.row,
+            col: self.col,
+            sheet_name: self.sheet_name.clone(),
+            extension: self.extension.clone(),
+            data: self.data.to_vec(),
+            name: self.name.clone(),
+        }
+    }
+}
 
 // Open an XML part of the workbook. Returns `None` if the part doesn't exist.
 pub(crate) fn xml_reader<'a, RS: Read + Seek>(
