@@ -151,7 +151,9 @@ fn parse_values<R: BufRead>(
     let mut buf = Vec::with_capacity(64);
     let mut position = 0;
     let mut image: Option<ImageKey> = None;
-    let mut in_v = false;
+    // Whether the reader is in the one value that is the image's position; the
+    // text of any other can be long and says nothing here.
+    let mut in_position = false;
     let mut v_count = 0;
     let mut text = String::new();
     loop {
@@ -168,18 +170,18 @@ fn parse_values<R: BufRead>(
                 v_count = 0;
             }
             Event::Start(e) if e.local_name().as_ref() == "v" => {
-                in_v = true;
+                in_position = matches!(image, Some((_, key)) if key == v_count);
                 text.clear();
             }
-            Event::Text(e) if in_v => text.push_str(&e.xml10_content()),
-            Event::CData(e) if in_v => text.push_str(&e.xml10_content()),
+            Event::Text(e) if in_position => text.push_str(&e.xml10_content()),
+            Event::CData(e) if in_position => text.push_str(&e.xml10_content()),
             Event::End(e) if e.local_name().as_ref() == "v" => {
-                in_v = false;
-                if let Some((kind, _)) = image.filter(|(_, key)| *key == v_count) {
+                if let Some((kind, _)) = image.filter(|_| in_position) {
                     if let Ok(index) = text.trim().parse() {
                         values.insert(position, (kind, index));
                     }
                 }
+                in_position = false;
                 v_count += 1;
             }
             Event::End(e) if e.local_name().as_ref() == "rv" => position += 1,
