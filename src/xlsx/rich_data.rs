@@ -164,7 +164,7 @@ fn parse_values<R: BufRead>(
             Event::Start(e) if e.local_name().as_ref() == "rv" => {
                 image = e
                     .raw_attr("s")?
-                    .and_then(|s| s.parse::<usize>().ok())
+                    .and_then(|s| s.trim().parse::<usize>().ok())
                     .and_then(|s| structures.get(s).copied())
                     .unwrap_or(unstated);
                 v_count = 0;
@@ -175,7 +175,10 @@ fn parse_values<R: BufRead>(
             }
             Event::Text(e) if in_position => text.push_str(&e.xml10_content()),
             Event::CData(e) if in_position => text.push_str(&e.xml10_content()),
-            Event::GeneralRef(e) if in_position => unescape_entity_to_buffer(&e, &mut text)?,
+            // A reference that stands for no character leaves no position.
+            Event::GeneralRef(e) if in_position => {
+                in_position = unescape_entity_to_buffer(&e, &mut text).is_ok();
+            }
             Event::End(e) if e.local_name().as_ref() == "v" => {
                 if let Some((kind, _)) = image.filter(|_| in_position) {
                     if let Ok(index) = text.trim().parse() {
@@ -364,7 +367,7 @@ impl<RS: Read + Seek> Xlsx<RS> {
         self.read_image_part("xl/richData/rdrichvaluestructure.xml", |xml| {
             parse_structures(xml, &mut structures)
         })?;
-        // Without web images, a value whose structure is not stated can only be
+        // Without web images, a value whose structure is not stated is taken for
         // an image placed in a cell, whose position is its first value.
         let unstated = (web_read == PartRead::Absent).then_some((RichImageKind::Local, 0));
         let mut values = HashMap::new();
@@ -428,7 +431,8 @@ impl<RS: Read + Seek> Xlsx<RS> {
                     }
                 })
             };
-            // A sheet that is malformed says so when its cells are read.
+            // Reading the cells reports a malformed sheet, except for an attribute
+            // that only this scan looks at.
             self.read_image_part(&sheet_path, find)?;
         }
 

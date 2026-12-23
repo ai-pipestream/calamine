@@ -32,6 +32,8 @@ struct RichValues<'a> {
     // Web images, the second of which has a stored image; no part lists them
     // if empty.
     web_images: &'a str,
+    // Whether the web images have a relationships part.
+    web_relationships: bool,
 }
 
 impl<'a> RichValues<'a> {
@@ -47,6 +49,7 @@ impl<'a> RichValues<'a> {
                 })
                 .collect(),
             web_images: r#"<webImageSrd><address r:id="rId1"/></webImageSrd><webImageSrd><address r:id="rId2"/><blip r:id="rId3"/></webImageSrd>"#,
+            web_relationships: true,
         }
     }
 }
@@ -90,6 +93,7 @@ fn rich_value_workbook(rich: &RichValues) -> Xlsx<Cursor<Vec<u8>>> {
         metadata,
         rows,
         web_images,
+        web_relationships,
     } = rich;
     let parts = [
         (
@@ -142,11 +146,15 @@ fn rich_value_workbook(rich: &RichValues) -> Xlsx<Cursor<Vec<u8>>> {
         ),
         (
             "xl/richData/_rels/rdRichValueWebImage.xml.rels",
-            rels(&[
-                ("rId1", "hyperlink", "https://example.com/lost.png"),
-                ("rId2", "hyperlink", "https://example.com/web.png"),
-                ("rId3", "image", "../media/web.png"),
-            ]),
+            if *web_relationships {
+                rels(&[
+                    ("rId1", "hyperlink", "https://example.com/lost.png"),
+                    ("rId2", "hyperlink", "https://example.com/web.png"),
+                    ("rId3", "image", "../media/web.png"),
+                ])
+            } else {
+                String::new()
+            },
         ),
         ("xl/media/placed0.png", "placed 0".to_string()),
         ("xl/media/placed1.png", "placed 1".to_string()),
@@ -212,6 +220,14 @@ fn test_xlsx_position_of_an_image_as_text() {
         let images = images_in_cells(&RichValues::new(&[&value], 1));
         assert_eq!(images, [image(0, 0, "placed 1")], "{position}");
     }
+    let images = images_in_cells(&RichValues::new(
+        &[
+            r#"<rv s="0"><v>&none;</v><v>5</v></rv>"#,
+            r#"<rv s=" 0 "><v>1</v><v>5</v></rv>"#,
+        ],
+        2,
+    ));
+    assert_eq!(images, [image(1, 0, "placed 1")], "one that cannot be read");
 }
 
 // A rich value that is no image, such as a linked data type, is no picture.
@@ -291,6 +307,20 @@ fn test_xlsx_placed_picture_without_its_structure() {
         [image(1, 0, "placed 0")],
         "only the first structure is stated"
     );
+    // A part for web images counts whatever can be read of it.
+    for (web_images, web_relationships) in [
+        ("<!-- none -->", true),
+        ("<webImageSrd><blip r:id=rId3/></webImageSrd>", true),
+        (r#"<webImageSrd><blip r:id="rId3"/></webImageSrd>"#, false),
+    ] {
+        let images = images_in_cells(&RichValues {
+            structures: "",
+            web_images,
+            web_relationships,
+            ..RichValues::new(&[PLACED_0], 1)
+        });
+        assert_eq!(images, [], "{web_images}");
+    }
 }
 
 // A malformed attribute in a part that only adds images costs the images that
