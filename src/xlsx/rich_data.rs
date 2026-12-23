@@ -215,45 +215,54 @@ fn parse_value_metadata<R: BufRead>(
     let mut types = 0;
     let mut rich_type = None;
     let mut records: Vec<Option<usize>> = Vec::new();
+    // How many elements the reader is in. A block can hold extensions, whose
+    // elements can have any name, so the metadata's own are told by their depth.
+    let mut depth = 0;
     loop {
         buf.clear();
         match xml.read_event_into(&mut buf)? {
-            Event::Start(e) => match e.local_name().as_ref() {
-                "metadataType" => {
-                    types += 1;
-                    if e.raw_attr("name")? == Some(RICH_VALUE) {
-                        rich_type = Some(types);
+            Event::Start(e) => {
+                depth += 1;
+                match (depth, e.local_name().as_ref()) {
+                    (3, "metadataType") => {
+                        types += 1;
+                        if e.raw_attr("name")? == Some(RICH_VALUE) {
+                            rich_type = Some(types);
+                        }
                     }
-                }
-                "futureMetadata" if e.raw_attr("name")? == Some(RICH_VALUE) => {
-                    part = Part::RichValues;
-                }
-                "valueMetadata" => part = Part::Cells,
-                "bk" if part == Part::RichValues => records.push(None),
-                "bk" if part == Part::Cells => blocks.push(None),
-                "rvb" if part == Part::RichValues => {
-                    if let (Some(i), Some(record)) = (e.raw_attr("i")?, records.last_mut()) {
-                        *record = i.parse().ok();
+                    (2, "futureMetadata") if e.raw_attr("name")? == Some(RICH_VALUE) => {
+                        part = Part::RichValues;
                     }
-                }
-                "rc" if part == Part::Cells => {
-                    let (t, v) = get_attrs!(e, "t" => t, "v" => v)?;
-                    let is_rich_value =
-                        rich_type.is_some() && t.and_then(|t| t.parse().ok()) == rich_type;
-                    if let (true, Some(block)) = (is_rich_value, blocks.last_mut()) {
-                        *block = v
-                            .and_then(|v| v.parse::<usize>().ok())
-                            .and_then(|v| records.get(v).copied().flatten());
+                    (2, "valueMetadata") => part = Part::Cells,
+                    (3, "bk") if part == Part::RichValues => records.push(None),
+                    (3, "bk") if part == Part::Cells => blocks.push(None),
+                    (_, "rvb") if part == Part::RichValues => {
+                        if let (Some(i), Some(record)) = (e.raw_attr("i")?, records.last_mut()) {
+                            *record = i.trim().parse().ok();
+                        }
                     }
+                    (4, "rc") if part == Part::Cells => {
+                        let (t, v) = get_attrs!(e, "t" => t, "v" => v)?;
+                        let is_rich_value = rich_type.is_some()
+                            && t.and_then(|t| t.trim().parse().ok()) == rich_type;
+                        if let (true, Some(block)) = (is_rich_value, blocks.last_mut()) {
+                            *block = v
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .and_then(|v| records.get(v).copied().flatten());
+                        }
+                    }
+                    _ => (),
                 }
-                _ => (),
-            },
-            // Without its end, the part may have named more values, or others.
-            Event::End(e) if e.local_name().as_ref() == "metadata" => return Ok(()),
-            Event::End(e)
-                if matches!(e.local_name().as_ref(), "futureMetadata" | "valueMetadata") =>
-            {
-                part = Part::Other;
+            }
+            Event::End(_) => {
+                depth -= 1;
+                match depth {
+                    // Without its end, the part may have named more values, or
+                    // others.
+                    0 => return Ok(()),
+                    1 => part = Part::Other,
+                    _ => (),
+                }
             }
             Event::Eof => return Err(XlsxError::XmlEof("metadata")),
             _ => (),
@@ -290,8 +299,8 @@ fn scan_rich_cells<R: BufRead>(
                     .transpose()?
                     .unwrap_or((current_row, next_col));
                 next_col = col.saturating_add(1);
-                if let Some(vm) =
-                    vm.and_then(|v| atoi_simd::parse::<usize, true, false>(v.as_bytes()).ok())
+                if let Some(vm) = vm
+                    .and_then(|v| atoi_simd::parse::<usize, true, false>(v.trim().as_bytes()).ok())
                 {
                     found(row, col, vm);
                 }

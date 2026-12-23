@@ -273,6 +273,63 @@ fn test_xlsx_rich_value_of_a_cell_is_named_by_metadata() {
     assert_eq!(images_in_cells(&cells), [image(0, 0, "placed 0")]);
 }
 
+// An extension in a block of metadata can name its elements as the metadata
+// names its own; they are still not the metadata's.
+#[test]
+fn test_xlsx_extension_in_the_metadata_of_values() {
+    let whole = metadata(&[1]);
+    for name in [
+        "metadata",
+        "futureMetadata",
+        "valueMetadata",
+        "metadataType",
+        "bk",
+        "rc",
+    ] {
+        let extension = format!(
+            r#"<extLst><ext uri="{{0}}"><x:{name} xmlns:x="urn:other" name="XLRICHVALUE" t="2" v="7"/></ext></extLst>"#
+        );
+        // In the block of a dynamic array, in the block of the rich value before
+        // what names it, and in the block a cell names.
+        for (at, start, end) in [
+            ("<bk/></futureMetadata>", "<bk>", "</bk></futureMetadata>"),
+            (r#"<ext uri="{3e2802c4}">"#, "", r#"<ext uri="{3e2802c4}">"#),
+            ("</bk></valueMetadata>", "", "</bk></valueMetadata>"),
+        ] {
+            assert_eq!(whole.matches(at).count(), 1, "{at}");
+            let metadata = whole.replace(at, &format!("{start}{extension}{end}"));
+            let images = images_in_cells(&RichValues {
+                metadata: &metadata,
+                ..RichValues::new(&[PLACED_0, PLACED_1], 1)
+            });
+            assert_eq!(images, [image(0, 0, "placed 1")], "{metadata}");
+        }
+    }
+}
+
+// XML Schema lets a number have white space around it.
+#[test]
+fn test_xlsx_white_space_around_the_numbers_of_rich_values() {
+    let plain = metadata(&[1]);
+    for (number, spaced) in [
+        (r#"rvb i="1""#, r#"rvb i=" 1 ""#),
+        (r#"rc t="2" v="0""#, r#"rc t=" 2 " v="0""#),
+        (r#"rc t="2" v="0""#, "rc t=\"2\" v=\"\n0\t\""),
+    ] {
+        assert_eq!(plain.matches(number).count(), 1, "{number}");
+        let images = images_in_cells(&RichValues {
+            metadata: &plain.replace(number, spaced),
+            ..RichValues::new(&[PLACED_0, PLACED_1], 1)
+        });
+        assert_eq!(images, [image(0, 0, "placed 1")], "{spaced}");
+    }
+    let images = images_in_cells(&RichValues {
+        rows: r#"<row r="1"><c r="A1" t="e" vm=" 1 "><v>#VALUE!</v></c></row>"#.to_string(),
+        ..RichValues::new(&[PLACED_0], 1)
+    });
+    assert_eq!(images, [image(0, 0, "placed 0")], "the number a cell has");
+}
+
 // In a workbook without web images, an image placed in a cell is found without a
 // structure that says it is one. With web images, such a value can be either.
 #[test]
