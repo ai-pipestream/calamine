@@ -29,7 +29,8 @@ struct RichValues<'a> {
     metadata: &'a str,
     // The rows of the sheet.
     rows: String,
-    // Web images, the second of which has a stored image.
+    // Web images, the second of which has a stored image; no part lists them
+    // if empty.
     web_images: &'a str,
 }
 
@@ -133,7 +134,11 @@ fn rich_value_workbook(rich: &RichValues) -> Xlsx<Cursor<Vec<u8>>> {
         ),
         (
             "xl/richData/rdRichValueWebImage.xml",
-            format!(r#"<webImagesSrd xmlns:r="{DOCUMENT}">{web_images}</webImagesSrd>"#),
+            if web_images.is_empty() {
+                String::new()
+            } else {
+                format!(r#"<webImagesSrd xmlns:r="{DOCUMENT}">{web_images}</webImagesSrd>"#)
+            },
         ),
         (
             "xl/richData/_rels/rdRichValueWebImage.xml.rels",
@@ -252,13 +257,15 @@ fn test_xlsx_rich_value_of_a_cell_is_named_by_metadata() {
     assert_eq!(images_in_cells(&cells), [image(0, 0, "placed 0")]);
 }
 
-// An image placed in a cell is found without a structure that says it is one.
+// In a workbook without web images, an image placed in a cell is found without a
+// structure that says it is one. With web images, such a value can be either.
 #[test]
 fn test_xlsx_placed_picture_without_its_structure() {
     let both = [image(0, 0, "placed 0"), image(1, 0, "placed 1")];
     let read = |structures: &str, values: &[&str]| {
         images_in_cells(&RichValues {
             structures,
+            web_images: "",
             ..RichValues::new(values, values.len())
         })
     };
@@ -271,6 +278,19 @@ fn test_xlsx_placed_picture_without_its_structure() {
     );
     let cut = r#"<rvStructures><s t="_localImage"><k n="_rvRel:Local"#;
     assert_eq!(read(cut, &[PLACED_0, PLACED_1]), both, "a part cut off");
+
+    let with_web_images = |structures: &str| {
+        images_in_cells(&RichValues {
+            structures,
+            ..RichValues::new(&[WEB, PLACED_0], 2)
+        })
+    };
+    assert_eq!(with_web_images(""), [], "either kind");
+    assert_eq!(
+        with_web_images(cut),
+        [image(1, 0, "placed 0")],
+        "only the first structure is stated"
+    );
 }
 
 // A malformed attribute in a part that only adds images costs the images that
@@ -279,6 +299,7 @@ fn test_xlsx_placed_picture_without_its_structure() {
 fn test_xlsx_malformed_rich_data_does_not_stop_the_workbook() {
     let images = images_in_cells(&RichValues {
         structures: "<rvStructures><s t=_localImage></s></rvStructures>",
+        web_images: "",
         ..RichValues::new(&[PLACED_0], 1)
     });
     assert_eq!(images, [image(0, 0, "placed 0")]);

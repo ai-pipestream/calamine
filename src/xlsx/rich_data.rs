@@ -142,10 +142,12 @@ fn parse_structures<R: BufRead>(
 }
 
 // Read which rich values are an image: a map from the position of the value to
-// the kind of image and its position in that kind's list.
+// the kind of image and its position in that kind's list. `unstated` stands for
+// the structure of a value whose structure the file does not state.
 fn parse_values<R: BufRead>(
     xml: &mut XmlReader<R>,
     structures: &[Option<ImageKey>],
+    unstated: Option<ImageKey>,
     values: &mut HashMap<usize, ImageKey>,
 ) -> Result<(), XlsxError> {
     let mut buf = Vec::with_capacity(64);
@@ -160,13 +162,11 @@ fn parse_values<R: BufRead>(
         buf.clear();
         match xml.read_event_into(&mut buf)? {
             Event::Start(e) if e.local_name().as_ref() == "rv" => {
-                // A value whose structure the file does not state is read as an
-                // image placed in a cell, whose position is its first value.
                 image = e
                     .raw_attr("s")?
                     .and_then(|s| s.parse::<usize>().ok())
                     .and_then(|s| structures.get(s).copied())
-                    .unwrap_or(Some((RichImageKind::Local, 0)));
+                    .unwrap_or(unstated);
                 v_count = 0;
             }
             Event::Start(e) if e.local_name().as_ref() == "v" => {
@@ -297,43 +297,51 @@ fn scan_rich_cells<R: BufRead>(
     }
 }
 
+// How much of a part of the workbook was read.
+#[derive(Clone, Copy, PartialEq)]
+enum PartRead {
+    Absent,
+    Cut,
+    Whole,
+}
+
 impl<RS: Read + Seek> Xlsx<RS> {
     // Read a part that only adds images to a workbook. A malformed one is read
     // as far as it goes, so that it does not keep the workbook from opening.
-    // Returns whether there was nothing more to read.
     fn read_image_part(
         &mut self,
         path: &str,
         parse: impl FnOnce(&mut XlReader<'_, RS>) -> Result<(), XlsxError>,
-    ) -> Result<bool, XlsxError> {
+    ) -> Result<PartRead, XlsxError> {
         let Some(xml) = xml_reader(&mut self.zip, path, &self.zip_path_cache) else {
-            return Ok(true);
+            return Ok(PartRead::Absent);
         };
-        let read = parse(&mut xml?);
-        if let Err(e) = &read {
-            warn!("{path} is not read to its end: {e}");
+        match parse(&mut xml?) {
+            Ok(()) => Ok(PartRead::Whole),
+            Err(e) => {
+                warn!("{path} is not read to its end: {e}");
+                Ok(PartRead::Cut)
+            }
         }
-        Ok(read.is_ok())
     }
 
-    // The images of one kind, by position, as normalized media paths.
+    // The images of one kind, by position, as normalized media paths, and how
+    // much of the part that lists them was read.
     fn read_rich_data_images(
         &mut self,
         part: &str,
         entry: &str,
         holder: &str,
-    ) -> Result<Vec<Vec<u8>>, XlsxError> {
+    ) -> Result<(Vec<Vec<u8>>, PartRead), XlsxError> {
         let mut rid_to_media = HashMap::new();
         self.read_image_part(&format!("xl/richData/_rels/{part}.rels"), |xml| {
             parse_image_rels(xml, &mut rid_to_media)
         })?;
         let mut images = Vec::new();
-        if !rid_to_media.is_empty() {
-            self.read_image_part(&format!("xl/richData/{part}"), |xml| {
-                parse_images(xml, entry, holder, &rid_to_media, &mut images)
-            })?;
-        }
-        Ok(images)
+        let read = self.read_image_part(&format!("xl/richData/{part}"), |xml| {
+            parse_images(xml, entry, holder, &rid_to_media, &mut images)
+        })?;
+        Ok((images, read))
     }
 
     // Parse xl/richData/ to find images embedded via Excel 365 rich data: the
@@ -344,19 +352,22 @@ impl<RS: Read + Seek> Xlsx<RS> {
         seen: &mut HashSet<Vec<u8>>,
         pics: &mut Vec<AnchoredPicture>,
     ) -> Result<(), XlsxError> {
-        let local_images = self.read_rich_data_images("richValueRel.xml", "rel", "rel")?;
-        let web_images =
+        let (local_images, _) = self.read_rich_data_images("richValueRel.xml", "rel", "rel")?;
+        let (web_images, web_read) =
             self.read_rich_data_images("rdRichValueWebImage.xml", "webImageSrd", "blip")?;
-        if local_images.is_empty() && web_images.is_empty() {
+        if local_images.iter().chain(&web_images).all(Vec::is_empty) {
             return Ok(());
         }
         let mut structures = Vec::new();
         self.read_image_part("xl/richData/rdrichvaluestructure.xml", |xml| {
             parse_structures(xml, &mut structures)
         })?;
+        // Without web images, a value whose structure is not stated can only be
+        // an image placed in a cell, whose position is its first value.
+        let unstated = (web_read == PartRead::Absent).then_some((RichImageKind::Local, 0));
         let mut values = HashMap::new();
         self.read_image_part("xl/richData/rdrichvalue.xml", |xml| {
-            parse_values(xml, &structures, &mut values)
+            parse_values(xml, &structures, unstated, &mut values)
         })?;
 
         // Find the media path of each rich value that is an image.
@@ -384,7 +395,7 @@ impl<RS: Read + Seek> Xlsx<RS> {
         // order; one whose metadata cannot be read may well state another.
         let rich_value = |vm: usize| {
             let block = vm.checked_sub(1)?;
-            if blocks.is_empty() && metadata_read {
+            if blocks.is_empty() && metadata_read != PartRead::Cut {
                 Some(block)
             } else {
                 blocks.get(block).copied().flatten()
