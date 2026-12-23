@@ -5,6 +5,8 @@
 #![warn(missing_docs)]
 
 mod cells_reader;
+#[cfg(feature = "picture")]
+mod rich_data;
 mod style_parser;
 
 use std::collections::HashMap;
@@ -1201,195 +1203,6 @@ impl<RS: Read + Seek> Xlsx<RS> {
         if !pics.is_empty() {
             self.pictures = Some(pics);
         }
-        Ok(())
-    }
-
-    // Parse xl/richData/ to find images embedded via Excel 365 rich data.
-    #[cfg(feature = "picture")]
-    fn read_rich_data_pictures(
-        &mut self,
-        media: &MediaMap,
-        seen: &mut HashSet<Vec<u8>>,
-        pics: &mut Vec<AnchoredPicture>,
-    ) -> Result<(), XlsxError> {
-        // Get rId -> normalized media path from richValueRel.xml.rels.
-        let mut rid_to_media: HashMap<String, Vec<u8>> = HashMap::new();
-        {
-            let path = "xl/richData/_rels/richValueRel.xml.rels";
-            let mut xml = match xml_reader(&mut self.zip, path, &self.zip_path_cache) {
-                None => return Ok(()),
-                Some(x) => x?,
-            };
-            let mut buf = Vec::with_capacity(64);
-            loop {
-                buf.clear();
-                match xml.read_event_into(&mut buf) {
-                    Ok(Event::Start(e)) if e.local_name().as_ref() == "Relationship" => {
-                        let (id, target, rel_type) =
-                            get_attrs!(e, "Id" => id, "Target" => target, "Type" => typ)?;
-                        let is_image = rel_type.is_some_and(|t| t.ends_with("/image"));
-                        if is_image {
-                            if let Some(id) = id {
-                                let id = decode_attr(id)?;
-                                if !id.is_empty() {
-                                    let target = match target {
-                                        Some(t) => decode_attr(t)?,
-                                        None => String::new(),
-                                    };
-                                    let norm = normalize_zip_path(
-                                        resolve_path("xl/richData", &target).as_bytes(),
-                                    );
-                                    rid_to_media.insert(id, norm);
-                                }
-                            }
-                        }
-                    }
-                    Ok(Event::End(e)) if e.local_name().as_ref() == "Relationships" => break,
-                    Ok(Event::Eof) | Err(_) => break,
-                    _ => (),
-                }
-            }
-        }
-
-        if rid_to_media.is_empty() {
-            return Ok(());
-        }
-
-        // Get ordered list of rIds from richValueRel.xml, index -> media path.
-        let mut idx_to_media: Vec<Vec<u8>> = Vec::new();
-        {
-            let path = "xl/richData/richValueRel.xml";
-            let mut xml = match xml_reader(&mut self.zip, path, &self.zip_path_cache) {
-                None => return Ok(()),
-                Some(x) => x?,
-            };
-            let mut buf = Vec::with_capacity(64);
-            loop {
-                buf.clear();
-                match xml.read_event_into(&mut buf) {
-                    Ok(Event::Start(e)) if e.local_name().as_ref() == "rel" => {
-                        // The rId is namespaced (`r:id`).
-                        let rid = match e.raw_attr_local("id")? {
-                            Some(val) => decode_attr(val)?,
-                            None => String::new(),
-                        };
-                        let media_path = rid_to_media.get(&rid).cloned().unwrap_or_default();
-                        idx_to_media.push(media_path);
-                    }
-                    Ok(Event::Eof) | Err(_) => break,
-                    _ => (),
-                }
-            }
-        }
-
-        if idx_to_media.is_empty() {
-            return Ok(());
-        }
-
-        // Convert rich-value index to image index (first <v>) from rdrichvalue.xml.
-        let mut rv_to_img_idx: HashMap<usize, usize> = HashMap::new();
-        {
-            let path = "xl/richData/rdrichvalue.xml";
-            let mut xml = match xml_reader(&mut self.zip, path, &self.zip_path_cache) {
-                None => return Ok(()),
-                Some(x) => x?,
-            };
-            let mut buf = Vec::with_capacity(64);
-            let mut rv_idx: usize = 0;
-            let mut in_rv = false;
-            let mut in_v = false;
-            let mut v_count: usize = 0;
-            let mut img_idx: usize = 0;
-
-            loop {
-                buf.clear();
-                match xml.read_event_into(&mut buf) {
-                    Ok(Event::Start(e)) if e.local_name().as_ref() == "rv" => {
-                        in_rv = true;
-                        v_count = 0;
-                        img_idx = 0;
-                    }
-                    Ok(Event::Start(e)) if in_rv && e.local_name().as_ref() == "v" => {
-                        in_v = true;
-                    }
-                    Ok(Event::Text(e)) if in_v && v_count == 0 => {
-                        img_idx = e.xml10_content().trim().parse().unwrap_or(0);
-                    }
-                    Ok(Event::End(e)) if e.local_name().as_ref() == "v" => {
-                        in_v = false;
-                        v_count += 1;
-                    }
-                    Ok(Event::End(e)) if e.local_name().as_ref() == "rv" => {
-                        rv_to_img_idx.insert(rv_idx, img_idx);
-                        rv_idx += 1;
-                        in_rv = false;
-                    }
-                    Ok(Event::Eof) | Err(_) => break,
-                    _ => (),
-                }
-            }
-        }
-
-        if rv_to_img_idx.is_empty() {
-            return Ok(());
-        }
-
-        // Scan each worksheet for cells carrying a vm (rich-value) attribute.
-        for sheet_idx in 0..self.sheets.len() {
-            let sheet_name = self.sheets[sheet_idx].0.clone();
-            let sheet_path = self.sheets[sheet_idx].1.clone();
-
-            let mut xml = match xml_reader(&mut self.zip, &sheet_path, &self.zip_path_cache) {
-                None => continue,
-                Some(x) => x?,
-            };
-
-            let mut buf = Vec::with_capacity(1024);
-            let mut current_row: u32 = 0;
-
-            loop {
-                buf.clear();
-                match xml.read_event_into(&mut buf) {
-                    Ok(Event::Start(e)) if e.local_name().as_ref() == "row" => {
-                        if let Some(r) = e.raw_attr("r")? {
-                            current_row =
-                                atoi_simd::parse::<u32, true, false>(r.as_bytes()).unwrap_or(1) - 1;
-                        }
-                    }
-                    Ok(Event::Start(e)) if e.local_name().as_ref() == "c" => {
-                        let (vm, r) = get_attrs!(e, "vm" => vm, "r" => r)?;
-                        let vm = vm.and_then(|v| {
-                            atoi_simd::parse::<usize, true, false>(v.as_bytes()).ok()
-                        });
-                        if let Some(vm_val) = vm {
-                            let rv_idx = vm_val.saturating_sub(1);
-                            if let Some(&img_idx) = rv_to_img_idx.get(&rv_idx) {
-                                if let Some(media_path) = idx_to_media.get(img_idx) {
-                                    if !media_path.is_empty() {
-                                        if let Some((ext, data)) = media.get(media_path) {
-                                            let col = r.map_or(0, col_from_cell_ref);
-                                            seen.insert(media_path.clone());
-                                            pics.push(AnchoredPicture {
-                                                extension: ext.clone(),
-                                                data: data.clone(),
-                                                sheet_name: sheet_name.clone(),
-                                                row: current_row,
-                                                col,
-                                                name: String::new(),
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Ok(Event::Eof) => break,
-                    Err(e) => return Err(XlsxError::Xml(e)),
-                    _ => (),
-                }
-            }
-        }
-
         Ok(())
     }
 
@@ -3123,20 +2936,6 @@ fn resolve_path(base: &str, target: &str) -> String {
     } else {
         format!("{base}/{target}")
     }
-}
-
-// Parse the 0-based column index from an A1-style cell reference like `B2`.
-#[cfg(feature = "picture")]
-fn col_from_cell_ref(cell_ref: &str) -> u32 {
-    let mut col: u32 = 0;
-    for &b in cell_ref.as_bytes() {
-        if b.is_ascii_alphabetic() {
-            col = col * 26 + (b.to_ascii_uppercase() - b'A') as u32 + 1;
-        } else {
-            break;
-        }
-    }
-    col.saturating_sub(1)
 }
 
 // The pictures in the `xl/media` folder are keyed by their normalized zip entry
