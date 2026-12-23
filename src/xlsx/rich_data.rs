@@ -278,9 +278,9 @@ fn parse_value_metadata<R: BufRead>(
                     (6, "rvb")
                         if part == Part::RichValues
                             && in_rich_extension
-                            && !matches!(
+                            && matches!(
                                 namespaces.resolve_element(e.name()).0,
-                                ResolveResult::Bound(namespace) if namespace.as_ref() != RICH_DATA
+                                ResolveResult::Bound(namespace) if namespace.as_ref() == RICH_DATA
                             ) =>
                     {
                         // The first one counts, should there be another.
