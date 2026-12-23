@@ -2938,20 +2938,6 @@ fn resolve_path(base: &str, target: &str) -> String {
     }
 }
 
-// Parse the 0-based column index from an A1-style cell reference like `B2`.
-#[cfg(feature = "picture")]
-fn col_from_cell_ref(cell_ref: &str) -> u32 {
-    let mut col: u32 = 0;
-    for &b in cell_ref.as_bytes() {
-        if b.is_ascii_alphabetic() {
-            col = col * 26 + (b.to_ascii_uppercase() - b'A') as u32 + 1;
-        } else {
-            break;
-        }
-    }
-    col.saturating_sub(1)
-}
-
 // The pictures in the `xl/media` folder are keyed by their normalized zip entry
 // name, with the file extension and the image data. The data is shared, so an
 // image anchored many times is held once however many anchors embed it.

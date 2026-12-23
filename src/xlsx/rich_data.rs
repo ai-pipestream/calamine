@@ -11,8 +11,8 @@ use log::warn;
 use quick_xml::events::Event;
 
 use super::{
-    col_from_cell_ref, resolve_path, xml_reader, AnchoredPicture, MediaMap, XlReader, Xlsx,
-    XlsxError, XmlReader,
+    get_row_column, resolve_path, xml_reader, AnchoredPicture, MediaMap, XlReader, Xlsx, XlsxError,
+    XmlReader,
 };
 use crate::attrs::{decode_attr, RawAttributes};
 use crate::utils::normalize_zip_path;
@@ -256,19 +256,18 @@ fn parse_value_metadata<R: BufRead>(
 impl<RS: Read + Seek> Xlsx<RS> {
     // Read a part that only adds images to a workbook. A malformed one is read
     // as far as it goes, so that it does not keep the workbook from opening.
-    // False if there is no such part.
     fn read_image_part(
         &mut self,
         path: &str,
         parse: impl FnOnce(&mut XlReader<'_, RS>) -> Result<(), XlsxError>,
-    ) -> Result<bool, XlsxError> {
+    ) -> Result<(), XlsxError> {
         let Some(xml) = xml_reader(&mut self.zip, path, &self.zip_path_cache) else {
-            return Ok(false);
+            return Ok(());
         };
         if let Err(e) = parse(&mut xml?) {
             warn!("{path} is not read to its end: {e}");
         }
-        Ok(true)
+        Ok(())
     }
 
     // The images of one kind, by position, as normalized media paths.
@@ -331,17 +330,18 @@ impl<RS: Read + Seek> Xlsx<RS> {
         }
 
         let mut blocks = Vec::new();
-        let has_metadata = self.read_image_part("xl/metadata.xml", |xml| {
+        self.read_image_part("xl/metadata.xml", |xml| {
             parse_value_metadata(xml, &mut blocks)
         })?;
-        // The rich value of a cell, by its `vm`. A file without metadata can
-        // only mean the rich values themselves, in their order.
+        // The rich value of a cell, by its `vm`. A file that states no
+        // value metadata can only mean the rich values themselves, in their
+        // order.
         let rich_value = |vm: usize| {
             let block = vm.checked_sub(1)?;
-            if has_metadata {
-                blocks.get(block).copied().flatten()
-            } else {
+            if blocks.is_empty() {
                 Some(block)
+            } else {
+                blocks.get(block).copied().flatten()
             }
         };
 
@@ -375,7 +375,9 @@ impl<RS: Read + Seek> Xlsx<RS> {
                     }
                     Ok(Event::Start(e)) if e.local_name().as_ref() == "c" => {
                         let (vm, r) = get_attrs!(e, "vm" => vm, "r" => r)?;
-                        let col = r.map_or(next_col, col_from_cell_ref);
+                        let (row, col) = r
+                            .and_then(|r| get_row_column(r).ok())
+                            .unwrap_or((current_row, next_col));
                         next_col = col.saturating_add(1);
                         let value = vm
                             .and_then(|v| atoi_simd::parse::<usize, true, false>(v.as_bytes()).ok())
@@ -388,7 +390,7 @@ impl<RS: Read + Seek> Xlsx<RS> {
                                         extension: ext.clone(),
                                         data: data.clone(),
                                         sheet_name: sheet_name.clone(),
-                                        row: current_row,
+                                        row,
                                         col,
                                         name: String::new(),
                                     });

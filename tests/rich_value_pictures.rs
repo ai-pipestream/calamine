@@ -218,6 +218,15 @@ fn test_xlsx_rich_value_of_a_cell_is_named_by_metadata() {
         read(&[PLACED_0, PLACED_1], &[1, 0]),
         [image(0, 0, "placed 1"), image(1, 0, "placed 0")]
     );
+    // Metadata that states no value is as good as none.
+    let cells = RichValues {
+        metadata: "<metadata/>",
+        ..RichValues::new(&[PLACED_0, PLACED_1], 2)
+    };
+    assert_eq!(
+        images_in_cells(&cells),
+        [image(0, 0, "placed 0"), image(1, 0, "placed 1")]
+    );
     // A cell can name metadata that is not there.
     let cells = RichValues {
         metadata: &metadata(&[0]),
@@ -268,7 +277,7 @@ fn test_xlsx_malformed_rich_data_does_not_stop_the_workbook() {
             "<metadata><metadataTypes><metadataType name=XLRICHVALUE/></metadataTypes></metadata>",
         ..RichValues::new(&[PLACED_0], 1)
     });
-    assert_eq!(images, [], "the cell's value is not known");
+    assert_eq!(images, [image(0, 0, "placed 0")]);
 }
 
 // Rows and cells may leave their reference out: each follows the one before.
@@ -279,6 +288,7 @@ fn test_xlsx_pictures_of_cells_without_a_reference() {
             r#"<row><c><v>1</v></c><c vm="1"/></row>"#,
             r#"<row r="5"><c r="C5"/><c vm="2"/></row>"#,
             r#"<row><c vm="1"/></row>"#,
+            r#"<row><c r="B9" vm="2"/></row>"#,
         )
         .to_string(),
         ..RichValues::new(&[PLACED_0, PLACED_1], 0)
@@ -288,7 +298,8 @@ fn test_xlsx_pictures_of_cells_without_a_reference() {
         [
             image(0, 1, "placed 0"),
             image(4, 3, "placed 1"),
-            image(5, 0, "placed 0")
+            image(5, 0, "placed 0"),
+            image(8, 1, "placed 1")
         ]
     );
 }
