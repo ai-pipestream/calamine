@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Read, Seek};
 
 use log::warn;
+use quick_xml::escape::unescape;
 use quick_xml::events::Event;
 use quick_xml::name::{NamespaceResolver, ResolveResult};
 
@@ -280,7 +281,9 @@ fn parse_value_metadata<R: BufRead>(
                             && in_rich_extension
                             && matches!(
                                 namespaces.resolve_element(e.name()).0,
-                                ResolveResult::Bound(namespace) if namespace.as_ref() == RICH_DATA
+                                ResolveResult::Bound(namespace)
+                                    if unescape(namespace.as_ref())
+                                        .is_ok_and(|name| name == RICH_DATA)
                             ) =>
                     {
                         // The first one counts, should there be another.

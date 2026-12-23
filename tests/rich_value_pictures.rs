@@ -374,6 +374,11 @@ fn test_xlsx_white_space_around_the_numbers_of_rich_values() {
         assert_eq!(images, [image(0, 0, "placed 1")], "{spaced}");
     }
     let images = images_in_cells(&RichValues {
+        metadata: &plain.replace("2017/richdata", "2017/richda&#116;a"),
+        ..RichValues::new(&[PLACED_0, PLACED_1], 1)
+    });
+    assert_eq!(images, [image(0, 0, "placed 1")], "an escaped namespace");
+    let images = images_in_cells(&RichValues {
         rows: r#"<row r="1"><c r="A1" t="e" vm=" 1 "><v>#VALUE!</v></c></row>"#.to_string(),
         ..RichValues::new(&[PLACED_0], 1)
     });
