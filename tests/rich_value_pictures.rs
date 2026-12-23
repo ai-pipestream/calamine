@@ -60,7 +60,7 @@ fn metadata(positions: &[usize]) -> String {
         .iter()
         .map(|i| {
             format!(
-                r#"<bk><extLst><ext uri="{{3e2802c4}}"><xlrd:rvb i="{i}"/></ext></extLst></bk>"#
+                r#"<bk><extLst><ext uri="{{3e2802c4-a4d2-4d8b-9148-e3be6c30e623}}"><xlrd:rvb i="{i}"/></ext></extLst></bk>"#
             )
         })
         .collect();
@@ -285,15 +285,20 @@ fn test_xlsx_extension_in_the_metadata_of_values() {
         "metadataType",
         "bk",
         "rc",
+        "rvb",
     ] {
         let extension = format!(
-            r#"<extLst><ext uri="{{0}}"><x:{name} xmlns:x="urn:other" name="XLRICHVALUE" t="2" v="7"/></ext></extLst>"#
+            r#"<extLst><ext uri="{{0}}"><x:{name} xmlns:x="urn:other" name="XLRICHVALUE" t="2" v="7" i="0"/></ext></extLst>"#
         );
         // In the block of a dynamic array, in the block of the rich value before
         // what names it, and in the block a cell names.
         for (at, start, end) in [
             ("<bk/></futureMetadata>", "<bk>", "</bk></futureMetadata>"),
-            (r#"<ext uri="{3e2802c4}">"#, "", r#"<ext uri="{3e2802c4}">"#),
+            (
+                r#"<ext uri="{3e2802c4-a4d2-4d8b-9148-e3be6c30e623}">"#,
+                "",
+                r#"<ext uri="{3e2802c4-a4d2-4d8b-9148-e3be6c30e623}">"#,
+            ),
             ("</bk></valueMetadata>", "", "</bk></valueMetadata>"),
         ] {
             assert_eq!(whole.matches(at).count(), 1, "{at}");
@@ -305,6 +310,48 @@ fn test_xlsx_extension_in_the_metadata_of_values() {
             assert_eq!(images, [image(0, 0, "placed 1")], "{metadata}");
         }
     }
+}
+
+// Beside the element that names the rich value, another of its name says nothing.
+#[test]
+fn test_xlsx_second_name_of_a_rich_value() {
+    let whole = metadata(&[1]);
+    let named = r#"<xlrd:rvb i="1"/>"#;
+    assert_eq!(whole.matches(named).count(), 1);
+    let other = r#"<x:rvb xmlns:x="urn:other" i="0"/>"#;
+    for replacement in [
+        format!("{named}{other}"),
+        format!("<x:other>{other}</x:other>{named}"),
+    ] {
+        let images = images_in_cells(&RichValues {
+            metadata: &whole.replace(named, &replacement),
+            ..RichValues::new(&[PLACED_0, PLACED_1], 1)
+        });
+        assert_eq!(images, [image(0, 0, "placed 1")], "{replacement}");
+    }
+}
+
+// Elements inside a value, a structure or a web image are not further ones.
+#[test]
+fn test_xlsx_elements_inside_the_parts_of_rich_values() {
+    let holds_a_value = r#"<rv s="2"><v>0</v><v><rv s="0"><v>0</v><v>5</v></rv></v></rv>"#;
+    assert_eq!(
+        images_in_cells(&RichValues::new(&[holds_a_value, PLACED_1], 2)),
+        [image(1, 0, "placed 1")]
+    );
+    let structures =
+        IMAGE_STRUCTURES.replace("<k ", r#"<k><s t="_webimage"><k n="x"/></s></k><k "#);
+    assert_ne!(structures, IMAGE_STRUCTURES);
+    let images = images_in_cells(&RichValues {
+        structures: &structures,
+        ..RichValues::new(&[r#"<rv s="0"><v>9</v><v>1</v><v>9</v><v>5</v></rv>"#], 1)
+    });
+    assert_eq!(images, [image(0, 0, "placed 1")], "a key that holds more");
+    let images = images_in_cells(&RichValues {
+        web_images: r#"<webImageSrd><x><webImageSrd/></x></webImageSrd><webImageSrd><blip r:id="rId3"/><x><blip r:id="rId9"/></x></webImageSrd>"#,
+        ..RichValues::new(&[WEB], 1)
+    });
+    assert_eq!(images, [image(0, 0, "web")], "a web image that holds more");
 }
 
 // XML Schema lets a number have white space around it.
@@ -404,8 +451,15 @@ fn test_xlsx_malformed_rich_data_does_not_stop_the_workbook() {
     });
     assert_eq!(images, [], "which value the cell has is not known");
 
-    // Cut off before the blocks, the metadata does not say that there are none.
+    // An end without its start ends no metadata.
     let whole = metadata(&[1]);
+    let images = images_in_cells(&RichValues {
+        metadata: &whole.replace("<cellMetadata>", "</bk></bk><cellMetadata>"),
+        ..RichValues::new(&[PLACED_0, PLACED_1], 1)
+    });
+    assert_eq!(images, [], "which value the cell has is not known");
+
+    // Cut off before the blocks, the metadata does not say that there are none.
     let cut = &whole[..whole.find("<valueMetadata>").unwrap()];
     for (metadata, expected) in [(&whole[..], vec![image(0, 0, "placed 1")]), (cut, vec![])] {
         let images = images_in_cells(&RichValues {

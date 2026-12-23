@@ -29,6 +29,10 @@ enum RichImageKind {
 // The value of a structure that says which image it is.
 type ImageKey = (RichImageKind, usize);
 
+// The parts below can hold extensions, whose elements can have any name. A
+// part's own elements are told from theirs by their depth: how many elements
+// they are in, counting themselves.
+
 // Read an xl/richData/ image relationship part: a map from relationship id to
 // normalized media path.
 fn parse_image_rels<R: BufRead>(
@@ -72,16 +76,20 @@ fn parse_images<R: BufRead>(
     rid_to_media: &HashMap<String, Vec<u8>>,
     images: &mut Vec<Vec<u8>>,
 ) -> Result<(), XlsxError> {
+    let holder_depth = if holder == entry { 2 } else { 3 };
     let mut buf = Vec::with_capacity(64);
+    let mut depth = 0;
     loop {
         buf.clear();
-        match xml.read_event_into(&mut buf)? {
+        let event = xml.read_event_into(&mut buf)?;
+        depth += depth_step(&event);
+        match event {
             Event::Start(e) => {
                 let name = e.local_name();
-                if name.as_ref() == entry {
+                if depth == 2 && name.as_ref() == entry {
                     images.push(Vec::new());
                 }
-                if name.as_ref() == holder {
+                if depth == holder_depth && name.as_ref() == holder {
                     // The rId is namespaced (`r:id`).
                     if let (Some(rid), Some(image)) = (e.raw_attr_local("id")?, images.last_mut()) {
                         if let Some(media_path) = rid_to_media.get(&decode_attr(rid)?) {
@@ -96,6 +104,15 @@ fn parse_images<R: BufRead>(
     }
 }
 
+// What an event adds to the depth of the reader.
+fn depth_step(event: &Event) -> i32 {
+    match event {
+        Event::Start(_) => 1,
+        Event::End(_) => -1,
+        _ => 0,
+    }
+}
+
 // Read what the rich value structures say about images: `None` for a structure
 // that is no image, such as a linked data type.
 fn parse_structures<R: BufRead>(
@@ -105,10 +122,13 @@ fn parse_structures<R: BufRead>(
     let mut buf = Vec::with_capacity(64);
     let mut kind = None;
     let mut key = 0;
+    let mut depth = 0;
     loop {
         buf.clear();
-        match xml.read_event_into(&mut buf)? {
-            Event::Start(e) if e.local_name().as_ref() == "s" => {
+        let event = xml.read_event_into(&mut buf)?;
+        depth += depth_step(&event);
+        match event {
+            Event::Start(e) if depth == 2 && e.local_name().as_ref() == "s" => {
                 kind = match e.raw_attr("t")? {
                     Some("_localImage") => Some(RichImageKind::Local),
                     Some("_webimage") => Some(RichImageKind::Web),
@@ -122,7 +142,7 @@ fn parse_structures<R: BufRead>(
                     _ => None,
                 });
             }
-            Event::Start(e) if e.local_name().as_ref() == "k" => {
+            Event::Start(e) if depth == 3 && e.local_name().as_ref() == "k" => {
                 let identifies = match kind {
                     Some(RichImageKind::Local) => "_rvRel:LocalImageIdentifier",
                     Some(RichImageKind::Web) => "WebImageIdentifier",
@@ -158,10 +178,13 @@ fn parse_values<R: BufRead>(
     let mut in_position = false;
     let mut v_count = 0;
     let mut text = String::new();
+    let mut depth = 0;
     loop {
         buf.clear();
-        match xml.read_event_into(&mut buf)? {
-            Event::Start(e) if e.local_name().as_ref() == "rv" => {
+        let event = xml.read_event_into(&mut buf)?;
+        depth += depth_step(&event);
+        match event {
+            Event::Start(e) if depth == 2 && e.local_name().as_ref() == "rv" => {
                 image = e
                     .raw_attr("s")?
                     .and_then(|s| s.trim().parse::<usize>().ok())
@@ -169,7 +192,7 @@ fn parse_values<R: BufRead>(
                     .unwrap_or(unstated);
                 v_count = 0;
             }
-            Event::Start(e) if e.local_name().as_ref() == "v" => {
+            Event::Start(e) if depth == 3 && e.local_name().as_ref() == "v" => {
                 in_position = matches!(image, Some((_, key)) if key == v_count);
                 text.clear();
             }
@@ -179,7 +202,7 @@ fn parse_values<R: BufRead>(
             Event::GeneralRef(e) if in_position => {
                 in_position = unescape_entity_to_buffer(&e, &mut text).is_ok();
             }
-            Event::End(e) if e.local_name().as_ref() == "v" => {
+            Event::End(e) if depth == 2 && e.local_name().as_ref() == "v" => {
                 if let Some((kind, _)) = image.filter(|_| in_position) {
                     if let Ok(index) = text.trim().parse() {
                         values.insert(position, (kind, index));
@@ -188,7 +211,7 @@ fn parse_values<R: BufRead>(
                 in_position = false;
                 v_count += 1;
             }
-            Event::End(e) if e.local_name().as_ref() == "rv" => position += 1,
+            Event::End(e) if depth == 1 && e.local_name().as_ref() == "rv" => position += 1,
             Event::Eof => return Ok(()),
             _ => (),
         }
@@ -204,6 +227,7 @@ fn parse_value_metadata<R: BufRead>(
     blocks: &mut Vec<Option<usize>>,
 ) -> Result<(), XlsxError> {
     const RICH_VALUE: &str = "XLRICHVALUE";
+    const RICH_EXTENSION: &str = "{3e2802c4-a4d2-4d8b-9148-e3be6c30e623}";
     #[derive(PartialEq)]
     enum Part {
         Other,
@@ -215,14 +239,15 @@ fn parse_value_metadata<R: BufRead>(
     let mut types = 0;
     let mut rich_type = None;
     let mut records: Vec<Option<usize>> = Vec::new();
-    // How many elements the reader is in. A block can hold extensions, whose
-    // elements can have any name, so the metadata's own are told by their depth.
+    // Whether the reader is in the extension that names the rich value.
+    let mut in_rich_extension = false;
     let mut depth = 0;
     loop {
         buf.clear();
-        match xml.read_event_into(&mut buf)? {
+        let event = xml.read_event_into(&mut buf)?;
+        depth += depth_step(&event);
+        match event {
             Event::Start(e) => {
-                depth += 1;
                 match (depth, e.local_name().as_ref()) {
                     (3, "metadataType") => {
                         types += 1;
@@ -236,8 +261,16 @@ fn parse_value_metadata<R: BufRead>(
                     (2, "valueMetadata") => part = Part::Cells,
                     (3, "bk") if part == Part::RichValues => records.push(None),
                     (3, "bk") if part == Part::Cells => blocks.push(None),
-                    (_, "rvb") if part == Part::RichValues => {
-                        if let (Some(i), Some(record)) = (e.raw_attr("i")?, records.last_mut()) {
+                    (5, "ext") => {
+                        in_rich_extension = e
+                            .raw_attr("uri")?
+                            .is_none_or(|uri| uri.trim().eq_ignore_ascii_case(RICH_EXTENSION));
+                    }
+                    (6, "rvb") if part == Part::RichValues && in_rich_extension => {
+                        // The first one counts, should there be another.
+                        if let (Some(i), Some(record @ None)) =
+                            (e.raw_attr("i")?, records.last_mut())
+                        {
                             *record = i.trim().parse().ok();
                         }
                     }
@@ -254,16 +287,13 @@ fn parse_value_metadata<R: BufRead>(
                     _ => (),
                 }
             }
-            Event::End(_) => {
-                depth -= 1;
-                match depth {
-                    // Without its end, the part may have named more values, or
-                    // others.
-                    0 => return Ok(()),
-                    1 => part = Part::Other,
-                    _ => (),
-                }
+            // Without its end, the part may have named more values, or others.
+            Event::End(e) if depth == 0 && e.local_name().as_ref() == "metadata" => return Ok(()),
+            // An end without a start: what else was read is not what it seems.
+            Event::End(_) if depth <= 0 => {
+                return Err(XlsxError::UnexpectedNode("end of an element"))
             }
+            Event::End(_) if depth == 1 => part = Part::Other,
             Event::Eof => return Err(XlsxError::XmlEof("metadata")),
             _ => (),
         }
