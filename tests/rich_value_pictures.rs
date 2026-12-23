@@ -316,6 +316,17 @@ fn test_xlsx_malformed_rich_data_does_not_stop_the_workbook() {
         ..RichValues::new(&[PLACED_0], 1)
     });
     assert_eq!(images, [], "which value the cell has is not known");
+
+    // Cut off before the blocks, the metadata does not say that there are none.
+    let whole = metadata(&[1]);
+    let cut = &whole[..whole.find("<valueMetadata>").unwrap()];
+    for (metadata, expected) in [(&whole[..], vec![image(0, 0, "placed 1")]), (cut, vec![])] {
+        let images = images_in_cells(&RichValues {
+            metadata,
+            ..RichValues::new(&[PLACED_0, PLACED_1], 1)
+        });
+        assert_eq!(images, expected, "{metadata}");
+    }
 }
 
 // A malformed cell costs the pictures after it on its sheet. Its own error

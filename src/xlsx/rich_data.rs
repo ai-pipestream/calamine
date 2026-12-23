@@ -245,12 +245,14 @@ fn parse_value_metadata<R: BufRead>(
                 }
                 _ => (),
             },
+            // Without its end, the part may have named more values, or others.
+            Event::End(e) if e.local_name().as_ref() == "metadata" => return Ok(()),
             Event::End(e)
                 if matches!(e.local_name().as_ref(), "futureMetadata" | "valueMetadata") =>
             {
                 part = Part::Other;
             }
-            Event::Eof => return Ok(()),
+            Event::Eof => return Err(XlsxError::XmlEof("metadata")),
             _ => (),
         }
     }
