@@ -11,11 +11,11 @@ use log::warn;
 use quick_xml::events::Event;
 
 use super::{
-    get_row_column, resolve_path, xml_reader, AnchoredPicture, MediaMap, XlReader, Xlsx, XlsxError,
-    XmlReader,
+    get_row, get_row_column, resolve_path, xml_reader, AnchoredPicture, MediaMap, XlReader, Xlsx,
+    XlsxError, XmlReader,
 };
 use crate::attrs::{decode_attr, RawAttributes};
-use crate::utils::normalize_zip_path;
+use crate::utils::{normalize_zip_path, unescape_entity_to_buffer};
 
 // The kinds of rich value that are an image. Each points into a list of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,6 +175,7 @@ fn parse_values<R: BufRead>(
             }
             Event::Text(e) if in_position => text.push_str(&e.xml10_content()),
             Event::CData(e) if in_position => text.push_str(&e.xml10_content()),
+            Event::GeneralRef(e) if in_position => unescape_entity_to_buffer(&e, &mut text)?,
             Event::End(e) if e.local_name().as_ref() == "v" => {
                 if let Some((kind, _)) = image.filter(|_| in_position) {
                     if let Ok(index) = text.trim().parse() {
@@ -255,21 +256,64 @@ fn parse_value_metadata<R: BufRead>(
     }
 }
 
+// Call `found` with the row, column and `vm` of every cell of a worksheet that
+// has one. A row or cell without a reference follows the one before it.
+fn scan_rich_cells<R: BufRead>(
+    xml: &mut XmlReader<R>,
+    mut found: impl FnMut(u32, u32, usize),
+) -> Result<(), XlsxError> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut next_row: u32 = 0;
+    let mut current_row: u32 = 0;
+    let mut next_col: u32 = 0;
+    loop {
+        buf.clear();
+        match xml.read_event_into(&mut buf)? {
+            Event::Start(e) if e.local_name().as_ref() == "row" => {
+                current_row = e
+                    .raw_attr("r")?
+                    .map(get_row)
+                    .transpose()?
+                    .unwrap_or(next_row);
+                next_row = current_row.saturating_add(1);
+                next_col = 0;
+            }
+            Event::Start(e) if e.local_name().as_ref() == "c" => {
+                let (vm, r) = get_attrs!(e, "vm" => vm, "r" => r)?;
+                let (row, col) = r
+                    .map(get_row_column)
+                    .transpose()?
+                    .unwrap_or((current_row, next_col));
+                next_col = col.saturating_add(1);
+                if let Some(vm) =
+                    vm.and_then(|v| atoi_simd::parse::<usize, true, false>(v.as_bytes()).ok())
+                {
+                    found(row, col, vm);
+                }
+            }
+            Event::Eof => return Ok(()),
+            _ => (),
+        }
+    }
+}
+
 impl<RS: Read + Seek> Xlsx<RS> {
     // Read a part that only adds images to a workbook. A malformed one is read
     // as far as it goes, so that it does not keep the workbook from opening.
+    // Returns whether there was nothing more to read.
     fn read_image_part(
         &mut self,
         path: &str,
         parse: impl FnOnce(&mut XlReader<'_, RS>) -> Result<(), XlsxError>,
-    ) -> Result<(), XlsxError> {
+    ) -> Result<bool, XlsxError> {
         let Some(xml) = xml_reader(&mut self.zip, path, &self.zip_path_cache) else {
-            return Ok(());
+            return Ok(true);
         };
-        if let Err(e) = parse(&mut xml?) {
+        let read = parse(&mut xml?);
+        if let Err(e) = &read {
             warn!("{path} is not read to its end: {e}");
         }
-        Ok(())
+        Ok(read.is_ok())
     }
 
     // The images of one kind, by position, as normalized media paths.
@@ -332,15 +376,15 @@ impl<RS: Read + Seek> Xlsx<RS> {
         }
 
         let mut blocks = Vec::new();
-        self.read_image_part("xl/metadata.xml", |xml| {
+        let metadata_read = self.read_image_part("xl/metadata.xml", |xml| {
             parse_value_metadata(xml, &mut blocks)
         })?;
         // The rich value of a cell, by its `vm`. A file that states no
         // value metadata can only mean the rich values themselves, in their
-        // order.
+        // order; one whose metadata cannot be read may well state another.
         let rich_value = |vm: usize| {
             let block = vm.checked_sub(1)?;
-            if blocks.is_empty() {
+            if blocks.is_empty() && metadata_read {
                 Some(block)
             } else {
                 blocks.get(block).copied().flatten()
@@ -352,59 +396,27 @@ impl<RS: Read + Seek> Xlsx<RS> {
             let sheet_name = self.sheets[sheet_idx].0.clone();
             let sheet_path = self.sheets[sheet_idx].1.clone();
 
-            let mut xml = match xml_reader(&mut self.zip, &sheet_path, &self.zip_path_cache) {
-                None => continue,
-                Some(x) => x?,
+            let find = |xml: &mut XlReader<'_, RS>| {
+                scan_rich_cells(xml, |row, col, vm| {
+                    let Some(media_path) = rich_value(vm).and_then(|value| rv_to_media.get(&value))
+                    else {
+                        return;
+                    };
+                    if let Some((ext, data)) = media.get(media_path) {
+                        seen.insert(media_path.clone());
+                        pics.push(AnchoredPicture {
+                            extension: ext.clone(),
+                            data: data.clone(),
+                            sheet_name: sheet_name.clone(),
+                            row,
+                            col,
+                            name: String::new(),
+                        });
+                    }
+                })
             };
-
-            let mut buf = Vec::with_capacity(1024);
-            // A row or cell without a reference follows the one before it.
-            let mut next_row: u32 = 0;
-            let mut current_row: u32 = 0;
-            let mut next_col: u32 = 0;
-
-            loop {
-                buf.clear();
-                match xml.read_event_into(&mut buf) {
-                    Ok(Event::Start(e)) if e.local_name().as_ref() == "row" => {
-                        current_row = e
-                            .raw_attr("r")?
-                            .and_then(|r| atoi_simd::parse::<u32, true, false>(r.as_bytes()).ok())
-                            .and_then(|r| r.checked_sub(1))
-                            .unwrap_or(next_row);
-                        next_row = current_row.saturating_add(1);
-                        next_col = 0;
-                    }
-                    Ok(Event::Start(e)) if e.local_name().as_ref() == "c" => {
-                        let (vm, r) = get_attrs!(e, "vm" => vm, "r" => r)?;
-                        let (row, col) = r
-                            .and_then(|r| get_row_column(r).ok())
-                            .unwrap_or((current_row, next_col));
-                        next_col = col.saturating_add(1);
-                        let value = vm
-                            .and_then(|v| atoi_simd::parse::<usize, true, false>(v.as_bytes()).ok())
-                            .and_then(rich_value);
-                        if let Some(value) = value {
-                            if let Some(media_path) = rv_to_media.get(&value) {
-                                if let Some((ext, data)) = media.get(media_path) {
-                                    seen.insert(media_path.clone());
-                                    pics.push(AnchoredPicture {
-                                        extension: ext.clone(),
-                                        data: data.clone(),
-                                        sheet_name: sheet_name.clone(),
-                                        row,
-                                        col,
-                                        name: String::new(),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    Ok(Event::Eof) => break,
-                    Err(e) => return Err(XlsxError::Xml(e)),
-                    _ => (),
-                }
-            }
+            // A sheet that is malformed says so when its cells are read.
+            self.read_image_part(&sheet_path, find)?;
         }
 
         Ok(())

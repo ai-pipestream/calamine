@@ -192,6 +192,23 @@ fn test_xlsx_picture_of_image_function() {
     );
 }
 
+// The position of an image is read whole, however its text is written. The text
+// of the other values is not part of it.
+#[test]
+fn test_xlsx_position_of_an_image_as_text() {
+    for position in [
+        "1",
+        "<![CDATA[1]]>",
+        "0&#49;",
+        "0<![CDATA[1]]>",
+        "<!-- 0 -->1",
+    ] {
+        let value = format!(r#"<rv s="0"><v>{position}</v><v>7</v><v/></rv>"#);
+        let images = images_in_cells(&RichValues::new(&[&value], 1));
+        assert_eq!(images, [image(0, 0, "placed 1")], "{position}");
+    }
+}
+
 // A rich value that is no image, such as a linked data type, is no picture.
 #[test]
 fn test_xlsx_rich_value_that_is_no_picture() {
@@ -277,7 +294,20 @@ fn test_xlsx_malformed_rich_data_does_not_stop_the_workbook() {
             "<metadata><metadataTypes><metadataType name=XLRICHVALUE/></metadataTypes></metadata>",
         ..RichValues::new(&[PLACED_0], 1)
     });
-    assert_eq!(images, [image(0, 0, "placed 0")]);
+    assert_eq!(images, [], "which value the cell has is not known");
+}
+
+// A malformed cell costs the pictures after it on its sheet. Its own error
+// comes when the cells are read.
+#[test]
+fn test_xlsx_malformed_sheet_does_not_stop_the_workbook() {
+    for malformed in ["<c r=A2/>", r#"<c r="XFE1" vm="1"/>"#] {
+        let images = images_in_cells(&RichValues {
+            rows: format!(r#"<row r="1"><c r="A1" vm="1"/></row><row r="2">{malformed}</row>"#),
+            ..RichValues::new(&[PLACED_0], 0)
+        });
+        assert_eq!(images, [image(0, 0, "placed 0")], "{malformed}");
+    }
 }
 
 // Rows and cells may leave their reference out: each follows the one before.
