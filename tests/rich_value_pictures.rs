@@ -321,6 +321,7 @@ fn test_xlsx_second_name_of_a_rich_value() {
     let other = r#"<x:rvb xmlns:x="urn:other" i="0"/>"#;
     for replacement in [
         format!("{named}{other}"),
+        format!("{other}{named}"),
         format!("<x:other>{other}</x:other>{named}"),
     ] {
         let images = images_in_cells(&RichValues {

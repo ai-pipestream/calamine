@@ -9,6 +9,7 @@ use std::io::{BufRead, Read, Seek};
 
 use log::warn;
 use quick_xml::events::Event;
+use quick_xml::name::{NamespaceResolver, ResolveResult};
 
 use super::{
     get_row, get_row_column, resolve_path, xml_reader, AnchoredPicture, MediaMap, XlReader, Xlsx,
@@ -227,6 +228,7 @@ fn parse_value_metadata<R: BufRead>(
     blocks: &mut Vec<Option<usize>>,
 ) -> Result<(), XlsxError> {
     const RICH_VALUE: &str = "XLRICHVALUE";
+    const RICH_DATA: &str = "http://schemas.microsoft.com/office/spreadsheetml/2017/richdata";
     const RICH_EXTENSION: &str = "{3e2802c4-a4d2-4d8b-9148-e3be6c30e623}";
     #[derive(PartialEq)]
     enum Part {
@@ -241,13 +243,20 @@ fn parse_value_metadata<R: BufRead>(
     let mut records: Vec<Option<usize>> = Vec::new();
     // Whether the reader is in the extension that names the rich value.
     let mut in_rich_extension = false;
+    // Another program's extension can have an element with the name of the one
+    // that names the rich value, so that one is told by its namespace.
+    let mut namespaces = NamespaceResolver::default();
     let mut depth = 0;
     loop {
         buf.clear();
         let event = xml.read_event_into(&mut buf)?;
         depth += depth_step(&event);
+        if matches!(event, Event::End(_)) {
+            namespaces.pop();
+        }
         match event {
             Event::Start(e) => {
+                namespaces.push(&e).map_err(quick_xml::Error::from)?;
                 match (depth, e.local_name().as_ref()) {
                     (3, "metadataType") => {
                         types += 1;
@@ -266,7 +275,14 @@ fn parse_value_metadata<R: BufRead>(
                             .raw_attr("uri")?
                             .is_none_or(|uri| uri.trim().eq_ignore_ascii_case(RICH_EXTENSION));
                     }
-                    (6, "rvb") if part == Part::RichValues && in_rich_extension => {
+                    (6, "rvb")
+                        if part == Part::RichValues
+                            && in_rich_extension
+                            && !matches!(
+                                namespaces.resolve_element(e.name()).0,
+                                ResolveResult::Bound(namespace) if namespace.as_ref() != RICH_DATA
+                            ) =>
+                    {
                         // The first one counts, should there be another.
                         if let (Some(i), Some(record @ None)) =
                             (e.raw_attr("i")?, records.last_mut())
