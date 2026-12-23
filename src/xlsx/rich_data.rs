@@ -5,13 +5,14 @@
 //! The images that rich values put in cells, read from `xl/richData/`.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Seek};
+use std::io::{BufRead, Read, Seek};
 
 use log::warn;
 use quick_xml::events::Event;
 
 use super::{
-    col_from_cell_ref, resolve_path, xml_reader, AnchoredPicture, MediaMap, Xlsx, XlsxError,
+    col_from_cell_ref, resolve_path, xml_reader, AnchoredPicture, MediaMap, XlReader, Xlsx,
+    XlsxError, XmlReader,
 };
 use crate::attrs::{decode_attr, RawAttributes};
 use crate::utils::normalize_zip_path;
@@ -25,157 +26,269 @@ enum RichImageKind {
     Web,
 }
 
-impl<RS: Read + Seek> Xlsx<RS> {
-    // Read the image relationships of a part of xl/richData/, as a map from
-    // relationship id to normalized media path. Empty if the part has none.
-    fn read_rich_data_image_rels(
-        &mut self,
-        path: &str,
-    ) -> Result<HashMap<String, Vec<u8>>, XlsxError> {
-        let mut rid_to_media: HashMap<String, Vec<u8>> = HashMap::new();
-        let mut xml = match xml_reader(&mut self.zip, path, &self.zip_path_cache) {
-            None => return Ok(rid_to_media),
-            Some(x) => x?,
-        };
-        let mut buf = Vec::with_capacity(64);
-        loop {
-            buf.clear();
-            match xml.read_event_into(&mut buf) {
-                Ok(Event::Start(e)) if e.local_name().as_ref() == "Relationship" => {
-                    let (id, target, rel_type) =
-                        get_attrs!(e, "Id" => id, "Target" => target, "Type" => typ)?;
-                    let is_image = rel_type.is_some_and(|t| t.ends_with("/image"));
-                    if is_image {
-                        if let Some(id) = id {
-                            let id = decode_attr(id)?;
-                            if !id.is_empty() {
-                                let target = match target {
-                                    Some(t) => decode_attr(t)?,
-                                    None => String::new(),
-                                };
-                                let norm = normalize_zip_path(
-                                    resolve_path("xl/richData", &target).as_bytes(),
-                                );
-                                rid_to_media.insert(id, norm);
-                            }
+// The value of a structure that says which image it is.
+type ImageKey = (RichImageKind, usize);
+
+// Read an xl/richData/ image relationship part: a map from relationship id to
+// normalized media path.
+fn parse_image_rels<R: BufRead>(
+    xml: &mut XmlReader<R>,
+    rid_to_media: &mut HashMap<String, Vec<u8>>,
+) -> Result<(), XlsxError> {
+    let mut buf = Vec::with_capacity(64);
+    loop {
+        buf.clear();
+        match xml.read_event_into(&mut buf)? {
+            Event::Start(e) if e.local_name().as_ref() == "Relationship" => {
+                let (id, target, rel_type) =
+                    get_attrs!(e, "Id" => id, "Target" => target, "Type" => typ)?;
+                if !rel_type.is_some_and(|t| t.ends_with("/image")) {
+                    continue;
+                }
+                let id = id.map(decode_attr).transpose()?.unwrap_or_default();
+                if id.is_empty() {
+                    continue;
+                }
+                let target = target.map(decode_attr).transpose()?.unwrap_or_default();
+                let media_path =
+                    normalize_zip_path(resolve_path("xl/richData", &target).as_bytes());
+                rid_to_media.insert(id, media_path);
+            }
+            Event::Eof => return Ok(()),
+            _ => (),
+        }
+    }
+}
+
+// Read the list of images that rich values of one kind point into by
+// position, as normalized media paths. Every `entry` element is one position;
+// its image is the relationship id on the element `holder`, which can be the
+// entry itself. An entry without an image, such as a web image that was never
+// downloaded, has an empty path.
+fn parse_images<R: BufRead>(
+    xml: &mut XmlReader<R>,
+    entry: &str,
+    holder: &str,
+    rid_to_media: &HashMap<String, Vec<u8>>,
+    images: &mut Vec<Vec<u8>>,
+) -> Result<(), XlsxError> {
+    let mut buf = Vec::with_capacity(64);
+    loop {
+        buf.clear();
+        match xml.read_event_into(&mut buf)? {
+            Event::Start(e) => {
+                let name = e.local_name();
+                if name.as_ref() == entry {
+                    images.push(Vec::new());
+                }
+                if name.as_ref() == holder {
+                    // The rId is namespaced (`r:id`).
+                    if let (Some(rid), Some(image)) = (e.raw_attr_local("id")?, images.last_mut()) {
+                        if let Some(media_path) = rid_to_media.get(&decode_attr(rid)?) {
+                            image.clone_from(media_path);
                         }
                     }
                 }
-                Ok(Event::End(e)) if e.local_name().as_ref() == "Relationships" => break,
-                Ok(Event::Eof) => break,
-                Err(e) => {
-                    warn!("{path} is not read to its end: {e}");
-                    break;
+            }
+            Event::Eof => return Ok(()),
+            _ => (),
+        }
+    }
+}
+
+// Read what the rich value structures say about images: `None` for a structure
+// that is no image, such as a linked data type.
+fn parse_structures<R: BufRead>(
+    xml: &mut XmlReader<R>,
+    structures: &mut Vec<Option<ImageKey>>,
+) -> Result<(), XlsxError> {
+    let mut buf = Vec::with_capacity(64);
+    let mut kind = None;
+    let mut key = 0;
+    loop {
+        buf.clear();
+        match xml.read_event_into(&mut buf)? {
+            Event::Start(e) if e.local_name().as_ref() == "s" => {
+                kind = match e.raw_attr("t")? {
+                    Some("_localImage") => Some(RichImageKind::Local),
+                    Some("_webimage") => Some(RichImageKind::Web),
+                    _ => None,
+                };
+                key = 0;
+                // An image placed in a cell is named by its first value unless
+                // the structure says otherwise.
+                structures.push(match kind {
+                    Some(RichImageKind::Local) => Some((RichImageKind::Local, 0)),
+                    _ => None,
+                });
+            }
+            Event::Start(e) if e.local_name().as_ref() == "k" => {
+                let identifies = match kind {
+                    Some(RichImageKind::Local) => "_rvRel:LocalImageIdentifier",
+                    Some(RichImageKind::Web) => "WebImageIdentifier",
+                    None => continue,
+                };
+                if e.raw_attr("n")? == Some(identifies) {
+                    if let (Some(kind), Some(structure)) = (kind, structures.last_mut()) {
+                        *structure = Some((kind, key));
+                    }
+                }
+                key += 1;
+            }
+            Event::Eof => return Ok(()),
+            _ => (),
+        }
+    }
+}
+
+// Read which rich values are an image: a map from the position of the value to
+// the kind of image and its position in that kind's list.
+fn parse_values<R: BufRead>(
+    xml: &mut XmlReader<R>,
+    structures: &[Option<ImageKey>],
+    values: &mut HashMap<usize, ImageKey>,
+) -> Result<(), XlsxError> {
+    let mut buf = Vec::with_capacity(64);
+    let mut position = 0;
+    let mut image: Option<ImageKey> = None;
+    let mut in_v = false;
+    let mut v_count = 0;
+    let mut text = String::new();
+    loop {
+        buf.clear();
+        match xml.read_event_into(&mut buf)? {
+            Event::Start(e) if e.local_name().as_ref() == "rv" => {
+                // A value whose structure the file does not state is read as an
+                // image placed in a cell, whose position is its first value.
+                image = e
+                    .raw_attr("s")?
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .and_then(|s| structures.get(s).copied())
+                    .unwrap_or(Some((RichImageKind::Local, 0)));
+                v_count = 0;
+            }
+            Event::Start(e) if e.local_name().as_ref() == "v" => {
+                in_v = true;
+                text.clear();
+            }
+            Event::Text(e) if in_v => text.push_str(&e.xml10_content()),
+            Event::CData(e) if in_v => text.push_str(&e.xml10_content()),
+            Event::End(e) if e.local_name().as_ref() == "v" => {
+                in_v = false;
+                if let Some((kind, _)) = image.filter(|(_, key)| *key == v_count) {
+                    if let Ok(index) = text.trim().parse() {
+                        values.insert(position, (kind, index));
+                    }
+                }
+                v_count += 1;
+            }
+            Event::End(e) if e.local_name().as_ref() == "rv" => position += 1,
+            Event::Eof => return Ok(()),
+            _ => (),
+        }
+    }
+}
+
+// Read xl/metadata.xml: for each value metadata block, which a cell names by
+// its 1-based position (`vm`), the position of the rich value it stands for.
+// The block names a record of a metadata type, and the record of the type
+// XLRICHVALUE names the rich value.
+fn parse_value_metadata<R: BufRead>(
+    xml: &mut XmlReader<R>,
+    blocks: &mut Vec<Option<usize>>,
+) -> Result<(), XlsxError> {
+    const RICH_VALUE: &str = "XLRICHVALUE";
+    #[derive(PartialEq)]
+    enum Part {
+        Other,
+        RichValues,
+        Cells,
+    }
+    let mut buf = Vec::with_capacity(64);
+    let mut part = Part::Other;
+    let mut types = 0;
+    let mut rich_type = None;
+    let mut records: Vec<Option<usize>> = Vec::new();
+    loop {
+        buf.clear();
+        match xml.read_event_into(&mut buf)? {
+            Event::Start(e) => match e.local_name().as_ref() {
+                "metadataType" => {
+                    types += 1;
+                    if e.raw_attr("name")? == Some(RICH_VALUE) {
+                        rich_type = Some(types);
+                    }
+                }
+                "futureMetadata" if e.raw_attr("name")? == Some(RICH_VALUE) => {
+                    part = Part::RichValues;
+                }
+                "valueMetadata" => part = Part::Cells,
+                "bk" if part == Part::RichValues => records.push(None),
+                "bk" if part == Part::Cells => blocks.push(None),
+                "rvb" if part == Part::RichValues => {
+                    if let (Some(i), Some(record)) = (e.raw_attr("i")?, records.last_mut()) {
+                        *record = i.parse().ok();
+                    }
+                }
+                "rc" if part == Part::Cells => {
+                    let (t, v) = get_attrs!(e, "t" => t, "v" => v)?;
+                    let is_rich_value =
+                        rich_type.is_some() && t.and_then(|t| t.parse().ok()) == rich_type;
+                    if let (true, Some(block)) = (is_rich_value, blocks.last_mut()) {
+                        *block = v
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .and_then(|v| records.get(v).copied().flatten());
+                    }
                 }
                 _ => (),
+            },
+            Event::End(e)
+                if matches!(e.local_name().as_ref(), "futureMetadata" | "valueMetadata") =>
+            {
+                part = Part::Other;
             }
+            Event::Eof => return Ok(()),
+            _ => (),
         }
-        Ok(rid_to_media)
+    }
+}
+
+impl<RS: Read + Seek> Xlsx<RS> {
+    // Read a part that only adds images to a workbook. A malformed one is read
+    // as far as it goes, so that it does not keep the workbook from opening.
+    // False if there is no such part.
+    fn read_image_part(
+        &mut self,
+        path: &str,
+        parse: impl FnOnce(&mut XlReader<'_, RS>) -> Result<(), XlsxError>,
+    ) -> Result<bool, XlsxError> {
+        let Some(xml) = xml_reader(&mut self.zip, path, &self.zip_path_cache) else {
+            return Ok(false);
+        };
+        if let Err(e) = parse(&mut xml?) {
+            warn!("{path} is not read to its end: {e}");
+        }
+        Ok(true)
     }
 
-    // Read the list of images that rich values of one kind point into by
-    // position, as normalized media paths. Every `entry` element is one
-    // position; its image is the relationship id on the element `holder`,
-    // which can be the entry itself. An entry without an image, such as a web
-    // image that was never downloaded, has an empty path.
+    // The images of one kind, by position, as normalized media paths.
     fn read_rich_data_images(
         &mut self,
         part: &str,
         entry: &str,
         holder: &str,
     ) -> Result<Vec<Vec<u8>>, XlsxError> {
-        let rid_to_media =
-            self.read_rich_data_image_rels(&format!("xl/richData/_rels/{part}.rels"))?;
-        let mut images: Vec<Vec<u8>> = Vec::new();
-        if rid_to_media.is_empty() {
-            return Ok(images);
-        }
-        let path = format!("xl/richData/{part}");
-        let mut xml = match xml_reader(&mut self.zip, &path, &self.zip_path_cache) {
-            None => return Ok(images),
-            Some(x) => x?,
-        };
-        let mut buf = Vec::with_capacity(64);
-        loop {
-            buf.clear();
-            match xml.read_event_into(&mut buf) {
-                Ok(Event::Start(e)) => {
-                    let name = e.local_name();
-                    if name.as_ref() == entry {
-                        images.push(Vec::new());
-                    }
-                    if name.as_ref() == holder {
-                        // The rId is namespaced (`r:id`).
-                        if let (Some(rid), Some(image)) =
-                            (e.raw_attr_local("id")?, images.last_mut())
-                        {
-                            if let Some(media_path) = rid_to_media.get(&decode_attr(rid)?) {
-                                image.clone_from(media_path);
-                            }
-                        }
-                    }
-                }
-                Ok(Event::Eof) => break,
-                Err(e) => {
-                    warn!("{path} is not read to its end: {e}");
-                    break;
-                }
-                _ => (),
-            }
+        let mut rid_to_media = HashMap::new();
+        self.read_image_part(&format!("xl/richData/_rels/{part}.rels"), |xml| {
+            parse_image_rels(xml, &mut rid_to_media)
+        })?;
+        let mut images = Vec::new();
+        if !rid_to_media.is_empty() {
+            self.read_image_part(&format!("xl/richData/{part}"), |xml| {
+                parse_images(xml, entry, holder, &rid_to_media, &mut images)
+            })?;
         }
         Ok(images)
-    }
-
-    // Read what the rich value structures say about images: for each
-    // structure, whether it is an image, of which kind, and which of its
-    // values is the position in that kind's list. `None` for a structure that
-    // is no image, such as a linked data type.
-    fn read_rich_image_structures(
-        &mut self,
-    ) -> Result<Vec<Option<(RichImageKind, usize)>>, XlsxError> {
-        let mut structures = Vec::new();
-        let path = "xl/richData/rdrichvaluestructure.xml";
-        let mut xml = match xml_reader(&mut self.zip, path, &self.zip_path_cache) {
-            None => return Ok(structures),
-            Some(x) => x?,
-        };
-        let mut buf = Vec::with_capacity(64);
-        let mut kind = None;
-        let mut key = 0;
-        loop {
-            buf.clear();
-            match xml.read_event_into(&mut buf) {
-                Ok(Event::Start(e)) if e.local_name().as_ref() == "s" => {
-                    kind = match e.raw_attr("t")? {
-                        Some("_localImage") => Some(RichImageKind::Local),
-                        Some("_webimage") => Some(RichImageKind::Web),
-                        _ => None,
-                    };
-                    key = 0;
-                    structures.push(None);
-                }
-                Ok(Event::Start(e)) if e.local_name().as_ref() == "k" => {
-                    let identifies = match kind {
-                        Some(RichImageKind::Local) => "_rvRel:LocalImageIdentifier",
-                        Some(RichImageKind::Web) => "WebImageIdentifier",
-                        None => continue,
-                    };
-                    if e.raw_attr("n")? == Some(identifies) {
-                        if let (Some(kind), Some(structure)) = (kind, structures.last_mut()) {
-                            *structure = Some((kind, key));
-                        }
-                    }
-                    key += 1;
-                }
-                Ok(Event::Eof) => break,
-                Err(e) => {
-                    warn!("{path} is not read to its end: {e}");
-                    break;
-                }
-                _ => (),
-            }
-        }
-        Ok(structures)
     }
 
     // Parse xl/richData/ to find images embedded via Excel 365 rich data: the
@@ -192,71 +305,45 @@ impl<RS: Read + Seek> Xlsx<RS> {
         if local_images.is_empty() && web_images.is_empty() {
             return Ok(());
         }
-        let structures = self.read_rich_image_structures()?;
+        let mut structures = Vec::new();
+        self.read_image_part("xl/richData/rdrichvaluestructure.xml", |xml| {
+            parse_structures(xml, &mut structures)
+        })?;
+        let mut values = HashMap::new();
+        self.read_image_part("xl/richData/rdrichvalue.xml", |xml| {
+            parse_values(xml, &structures, &mut values)
+        })?;
 
         // Find the media path of each rich value that is an image.
         let mut rv_to_media: HashMap<usize, Vec<u8>> = HashMap::new();
-        {
-            let path = "xl/richData/rdrichvalue.xml";
-            let mut xml = match xml_reader(&mut self.zip, path, &self.zip_path_cache) {
-                None => return Ok(()),
-                Some(x) => x?,
+        for (position, (kind, index)) in values {
+            let images = match kind {
+                RichImageKind::Local => &local_images,
+                RichImageKind::Web => &web_images,
             };
-            let mut buf = Vec::with_capacity(64);
-            let mut rv_idx: usize = 0;
-            let mut image: Option<(RichImageKind, usize)> = None;
-            let mut in_v = false;
-            let mut v_count: usize = 0;
-            let mut img_idx: Option<usize> = None;
-
-            loop {
-                buf.clear();
-                match xml.read_event_into(&mut buf) {
-                    Ok(Event::Start(e)) if e.local_name().as_ref() == "rv" => {
-                        image = e
-                            .raw_attr("s")?
-                            .and_then(|s| s.parse::<usize>().ok())
-                            .and_then(|s| structures.get(s).copied().flatten());
-                        v_count = 0;
-                        img_idx = None;
-                    }
-                    Ok(Event::Start(e)) if e.local_name().as_ref() == "v" => in_v = true,
-                    Ok(Event::Text(e)) if in_v => {
-                        if image.is_some_and(|(_, key)| key == v_count) {
-                            img_idx = e.xml10_content().trim().parse().ok();
-                        }
-                    }
-                    Ok(Event::End(e)) if e.local_name().as_ref() == "v" => {
-                        in_v = false;
-                        v_count += 1;
-                    }
-                    Ok(Event::End(e)) if e.local_name().as_ref() == "rv" => {
-                        if let (Some((kind, _)), Some(img_idx)) = (image, img_idx) {
-                            let images = match kind {
-                                RichImageKind::Local => &local_images,
-                                RichImageKind::Web => &web_images,
-                            };
-                            if let Some(media_path) =
-                                images.get(img_idx).filter(|path| !path.is_empty())
-                            {
-                                rv_to_media.insert(rv_idx, media_path.clone());
-                            }
-                        }
-                        rv_idx += 1;
-                    }
-                    Ok(Event::Eof) => break,
-                    Err(e) => {
-                        warn!("{path} is not read to its end: {e}");
-                        break;
-                    }
-                    _ => (),
-                }
+            if let Some(media_path) = images.get(index).filter(|path| !path.is_empty()) {
+                rv_to_media.insert(position, media_path.clone());
             }
         }
 
         if rv_to_media.is_empty() {
             return Ok(());
         }
+
+        let mut blocks = Vec::new();
+        let has_metadata = self.read_image_part("xl/metadata.xml", |xml| {
+            parse_value_metadata(xml, &mut blocks)
+        })?;
+        // The rich value of a cell, by its `vm`. A file without metadata can
+        // only mean the rich values themselves, in their order.
+        let rich_value = |vm: usize| {
+            let block = vm.checked_sub(1)?;
+            if has_metadata {
+                blocks.get(block).copied().flatten()
+            } else {
+                Some(block)
+            }
+        };
 
         // Scan each worksheet for cells carrying a vm (rich-value) attribute.
         for sheet_idx in 0..self.sheets.len() {
@@ -269,27 +356,33 @@ impl<RS: Read + Seek> Xlsx<RS> {
             };
 
             let mut buf = Vec::with_capacity(1024);
+            // A row or cell without a reference follows the one before it.
+            let mut next_row: u32 = 0;
             let mut current_row: u32 = 0;
+            let mut next_col: u32 = 0;
 
             loop {
                 buf.clear();
                 match xml.read_event_into(&mut buf) {
                     Ok(Event::Start(e)) if e.local_name().as_ref() == "row" => {
-                        if let Some(r) = e.raw_attr("r")? {
-                            current_row =
-                                atoi_simd::parse::<u32, true, false>(r.as_bytes()).unwrap_or(1) - 1;
-                        }
+                        current_row = e
+                            .raw_attr("r")?
+                            .and_then(|r| atoi_simd::parse::<u32, true, false>(r.as_bytes()).ok())
+                            .and_then(|r| r.checked_sub(1))
+                            .unwrap_or(next_row);
+                        next_row = current_row.saturating_add(1);
+                        next_col = 0;
                     }
                     Ok(Event::Start(e)) if e.local_name().as_ref() == "c" => {
                         let (vm, r) = get_attrs!(e, "vm" => vm, "r" => r)?;
-                        let vm = vm.and_then(|v| {
-                            atoi_simd::parse::<usize, true, false>(v.as_bytes()).ok()
-                        });
-                        if let Some(vm_val) = vm {
-                            let rv_idx = vm_val.saturating_sub(1);
-                            if let Some(media_path) = rv_to_media.get(&rv_idx) {
+                        let col = r.map_or(next_col, col_from_cell_ref);
+                        next_col = col.saturating_add(1);
+                        let value = vm
+                            .and_then(|v| atoi_simd::parse::<usize, true, false>(v.as_bytes()).ok())
+                            .and_then(rich_value);
+                        if let Some(value) = value {
+                            if let Some(media_path) = rv_to_media.get(&value) {
                                 if let Some((ext, data)) = media.get(media_path) {
-                                    let col = r.map_or(0, col_from_cell_ref);
                                     seen.insert(media_path.clone());
                                     pics.push(AnchoredPicture {
                                         extension: ext.clone(),

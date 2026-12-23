@@ -10,12 +10,68 @@ use std::io::{Cursor, Write};
 
 use calamine::{Reader, Xlsx};
 
-// A workbook with one sheet whose cells A1, A2, ... each hold one rich value.
-// `structures` are the rich value structures, `values` the `<rv>` elements in
-// cell order. The media are "placed.png" for images placed in cells, and
-// "web.png" for the second of two IMAGE() addresses, the first of which has no
-// stored image.
-fn rich_value_workbook(structures: &str, values: &[&str]) -> Xlsx<Cursor<Vec<u8>>> {
+const IMAGE_STRUCTURES: &str = concat!(
+    "<rvStructures>",
+    r#"<s t="_localImage"><k n="_rvRel:LocalImageIdentifier" t="i"/><k n="CalcOrigin" t="i"/></s>"#,
+    // The position is the value of the key that names it, wherever it is.
+    r#"<s t="_webimage"><k n="CalcOrigin" t="i"/><k n="WebImageIdentifier" t="i"/></s>"#,
+    r#"<s t="_linkedentity2"><k n="%EntityServiceId" t="i"/><k n="Flag" t="r"/></s>"#,
+    "</rvStructures>",
+);
+
+// The parts of a workbook that say which cell holds which rich value.
+struct RichValues<'a> {
+    // The structure part; none is written if empty.
+    structures: &'a str,
+    // The `<rv>` elements.
+    values: &'a [&'a str],
+    // The metadata part; none is written if empty.
+    metadata: &'a str,
+    // The rows of the sheet.
+    rows: String,
+    // Web images, the second of which has a stored image.
+    web_images: &'a str,
+}
+
+impl<'a> RichValues<'a> {
+    // Cells A1, A2, ... that hold the value metadata 1, 2, ...
+    fn new(values: &'a [&'a str], cells: usize) -> Self {
+        RichValues {
+            structures: IMAGE_STRUCTURES,
+            values,
+            metadata: "",
+            rows: (1..=cells)
+                .map(|n| {
+                    format!(r#"<row r="{n}"><c r="A{n}" t="e" vm="{n}"><v>#VALUE!</v></c></row>"#)
+                })
+                .collect(),
+            web_images: r#"<webImageSrd><address r:id="rId1"/></webImageSrd><webImageSrd><address r:id="rId2"/><blip r:id="rId3"/></webImageSrd>"#,
+        }
+    }
+}
+
+// Metadata whose blocks 1, 2, ... stand for the rich values at `positions`.
+fn metadata(positions: &[usize]) -> String {
+    let records: String = positions
+        .iter()
+        .map(|i| {
+            format!(
+                r#"<bk><extLst><ext uri="{{3e2802c4}}"><xlrd:rvb i="{i}"/></ext></extLst></bk>"#
+            )
+        })
+        .collect();
+    let blocks: String = (0..positions.len())
+        .map(|v| format!(r#"<bk><rc t="2" v="{v}"/></bk>"#))
+        .collect();
+    // A dynamic array has metadata of its own, which is about no rich value.
+    format!(
+        r#"<metadata xmlns:xlrd="http://schemas.microsoft.com/office/spreadsheetml/2017/richdata"><metadataTypes><metadataType name="XLDAPR"/><metadataType name="XLRICHVALUE"/></metadataTypes><futureMetadata name="XLDAPR"><bk/></futureMetadata><futureMetadata name="XLRICHVALUE">{records}</futureMetadata><cellMetadata><bk><rc t="1" v="0"/></bk></cellMetadata><valueMetadata>{blocks}</valueMetadata></metadata>"#
+    )
+}
+
+// A workbook with one sheet "S". The media are "placed0.png" and "placed1.png"
+// for images placed in cells, and "web.png" for the image of an IMAGE().
+fn rich_value_workbook(rich: &RichValues) -> Xlsx<Cursor<Vec<u8>>> {
     const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
     const PACKAGE: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
     const DOCUMENT: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -27,9 +83,13 @@ fn rich_value_workbook(structures: &str, values: &[&str]) -> Xlsx<Cursor<Vec<u8>
         }
         out + "</Relationships>"
     };
-    let rows: String = (1..=values.len())
-        .map(|n| format!(r#"<row r="{n}"><c r="A{n}" t="e" vm="{n}"><v>#VALUE!</v></c></row>"#))
-        .collect();
+    let RichValues {
+        structures,
+        values,
+        metadata,
+        rows,
+        web_images,
+    } = rich;
     let parts = [
         (
             "_rels/.rels",
@@ -51,25 +111,29 @@ fn rich_value_workbook(structures: &str, values: &[&str]) -> Xlsx<Cursor<Vec<u8>
         ),
         (
             "xl/richData/rdrichvaluestructure.xml",
-            format!("<rvStructures>{structures}</rvStructures>"),
+            structures.to_string(),
         ),
+        ("xl/metadata.xml", metadata.to_string()),
         (
             "xl/richData/rdrichvalue.xml",
             format!("<rvData>{}</rvData>", values.concat()),
         ),
         (
             "xl/richData/richValueRel.xml",
-            format!(r#"<richValueRels xmlns:r="{DOCUMENT}"><rel r:id="rId1"/></richValueRels>"#),
+            format!(
+                r#"<richValueRels xmlns:r="{DOCUMENT}"><rel r:id="rId1"/><rel r:id="rId2"/></richValueRels>"#
+            ),
         ),
         (
             "xl/richData/_rels/richValueRel.xml.rels",
-            rels(&[("rId1", "image", "../media/placed.png")]),
+            rels(&[
+                ("rId1", "image", "../media/placed0.png"),
+                ("rId2", "image", "../media/placed1.png"),
+            ]),
         ),
         (
             "xl/richData/rdRichValueWebImage.xml",
-            format!(
-                r#"<webImagesSrd xmlns:r="{DOCUMENT}"><webImageSrd><address r:id="rId1"/></webImageSrd><webImageSrd><address r:id="rId2"/><blip r:id="rId3"/></webImageSrd></webImagesSrd>"#
-            ),
+            format!(r#"<webImagesSrd xmlns:r="{DOCUMENT}">{web_images}</webImagesSrd>"#),
         ),
         (
             "xl/richData/_rels/rdRichValueWebImage.xml.rels",
@@ -79,49 +143,51 @@ fn rich_value_workbook(structures: &str, values: &[&str]) -> Xlsx<Cursor<Vec<u8>
                 ("rId3", "image", "../media/web.png"),
             ]),
         ),
-        ("xl/media/placed.png", "placed".to_string()),
+        ("xl/media/placed0.png", "placed 0".to_string()),
+        ("xl/media/placed1.png", "placed 1".to_string()),
         ("xl/media/web.png", "web".to_string()),
     ];
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    for (name, content) in parts {
+    for (name, content) in parts.iter().filter(|(_, content)| !content.is_empty()) {
         writer
-            .start_file(name, zip::write::SimpleFileOptions::default())
+            .start_file(*name, zip::write::SimpleFileOptions::default())
             .unwrap();
         writer.write_all(content.as_bytes()).unwrap();
     }
     Xlsx::new(writer.finish().unwrap()).unwrap()
 }
 
-// The images in cells, as (row, image data).
-fn images_in_cells(workbook: &Xlsx<Cursor<Vec<u8>>>) -> Vec<(u32, String)> {
-    workbook
+// The images in cells, as (row, column, image data).
+fn images_in_cells(rich: &RichValues) -> Vec<(u32, u32, String)> {
+    rich_value_workbook(rich)
         .pictures_with_metadata()
         .into_iter()
         .filter(|picture| !picture.sheet_name.is_empty())
-        .map(|picture| (picture.row, String::from_utf8(picture.data).unwrap()))
+        .map(|picture| {
+            let image = String::from_utf8(picture.data).unwrap();
+            (picture.row, picture.col, image)
+        })
         .collect()
 }
+
+fn image(row: u32, col: u32, data: &str) -> (u32, u32, String) {
+    (row, col, data.to_string())
+}
+
+const PLACED_0: &str = r#"<rv s="0"><v>0</v><v>5</v></rv>"#;
+const PLACED_1: &str = r#"<rv s="0"><v>1</v><v>5</v></rv>"#;
+const WEB_LOST: &str = r#"<rv s="1"><v>1</v><v>0</v></rv>"#;
+const WEB: &str = r#"<rv s="1"><v>1</v><v>1</v></rv>"#;
+const ENTITY: &str = r#"<rv s="2"><v>0</v><v>1</v></rv>"#;
 
 // The image of an IMAGE() formula is found in its cell, and is not taken for
 // an image placed in a cell that has the same position in its own list.
 #[test]
 fn test_xlsx_picture_of_image_function() {
-    let structures = concat!(
-        r#"<s t="_localImage"><k n="_rvRel:LocalImageIdentifier" t="i"/><k n="CalcOrigin" t="i"/></s>"#,
-        // The position is the value of the key that names it, wherever it is.
-        r#"<s t="_webimage"><k n="CalcOrigin" t="i"/><k n="WebImageIdentifier" t="i"/></s>"#,
-    );
-    let workbook = rich_value_workbook(
-        structures,
-        &[
-            r#"<rv s="0"><v>0</v><v>5</v></rv>"#,
-            r#"<rv s="1"><v>1</v><v>1</v></rv>"#,
-            r#"<rv s="1"><v>1</v><v>0</v></rv>"#,
-        ],
-    );
+    let images = images_in_cells(&RichValues::new(&[PLACED_0, WEB, WEB_LOST], 3));
     assert_eq!(
-        images_in_cells(&workbook),
-        [(0, "placed".to_string()), (1, "web".to_string())],
+        images,
+        [image(0, 0, "placed 0"), image(1, 0, "web")],
         "the third cell's image was never stored"
     );
 }
@@ -129,9 +195,100 @@ fn test_xlsx_picture_of_image_function() {
 // A rich value that is no image, such as a linked data type, is no picture.
 #[test]
 fn test_xlsx_rich_value_that_is_no_picture() {
-    let workbook = rich_value_workbook(
-        r#"<s t="_linkedentity2"><k n="%EntityServiceId" t="i"/></s>"#,
-        &[r#"<rv s="0"><v>0</v></rv>"#],
+    assert_eq!(images_in_cells(&RichValues::new(&[ENTITY], 1)), []);
+}
+
+// A cell names its rich value through the workbook's metadata. Values nested
+// in another value, such as the flag of a country, belong to no cell.
+#[test]
+fn test_xlsx_rich_value_of_a_cell_is_named_by_metadata() {
+    let read = |values: &[&str], positions: &[usize]| {
+        images_in_cells(&RichValues {
+            metadata: &metadata(positions),
+            ..RichValues::new(values, positions.len())
+        })
+    };
+    assert_eq!(read(&[ENTITY, WEB, ENTITY], &[0, 2]), []);
+    assert_eq!(read(&[WEB, ENTITY], &[1]), []);
+    assert_eq!(
+        read(&[ENTITY, WEB, PLACED_1], &[0, 2]),
+        [image(1, 0, "placed 1")]
     );
-    assert_eq!(images_in_cells(&workbook), []);
+    assert_eq!(
+        read(&[PLACED_0, PLACED_1], &[1, 0]),
+        [image(0, 0, "placed 1"), image(1, 0, "placed 0")]
+    );
+    // A cell can name metadata that is not there.
+    let cells = RichValues {
+        metadata: &metadata(&[0]),
+        ..RichValues::new(&[PLACED_0, PLACED_1], 2)
+    };
+    assert_eq!(images_in_cells(&cells), [image(0, 0, "placed 0")]);
+}
+
+// An image placed in a cell is found without a structure that says it is one.
+#[test]
+fn test_xlsx_placed_picture_without_its_structure() {
+    let both = [image(0, 0, "placed 0"), image(1, 0, "placed 1")];
+    let read = |structures: &str, values: &[&str]| {
+        images_in_cells(&RichValues {
+            structures,
+            ..RichValues::new(values, values.len())
+        })
+    };
+    assert_eq!(read("", &[PLACED_0, PLACED_1]), both, "no structure part");
+    let unstated = r#"<rv><v>1</v><v>5</v></rv>"#;
+    assert_eq!(
+        read(IMAGE_STRUCTURES, &[PLACED_0, unstated]),
+        both,
+        "a value without a structure"
+    );
+    let cut = r#"<rvStructures><s t="_localImage"><k n="_rvRel:Local"#;
+    assert_eq!(read(cut, &[PLACED_0, PLACED_1]), both, "a part cut off");
+}
+
+// A malformed attribute in a part that only adds images costs the images that
+// follow it, not the workbook.
+#[test]
+fn test_xlsx_malformed_rich_data_does_not_stop_the_workbook() {
+    let images = images_in_cells(&RichValues {
+        structures: "<rvStructures><s t=_localImage></s></rvStructures>",
+        ..RichValues::new(&[PLACED_0], 1)
+    });
+    assert_eq!(images, [image(0, 0, "placed 0")]);
+
+    let images = images_in_cells(&RichValues {
+        web_images: "<webImageSrd><blip r:id=rId3/></webImageSrd>",
+        ..RichValues::new(&[PLACED_0], 1)
+    });
+    assert_eq!(images, [image(0, 0, "placed 0")]);
+
+    let images = images_in_cells(&RichValues {
+        metadata:
+            "<metadata><metadataTypes><metadataType name=XLRICHVALUE/></metadataTypes></metadata>",
+        ..RichValues::new(&[PLACED_0], 1)
+    });
+    assert_eq!(images, [], "the cell's value is not known");
+}
+
+// Rows and cells may leave their reference out: each follows the one before.
+#[test]
+fn test_xlsx_pictures_of_cells_without_a_reference() {
+    let images = images_in_cells(&RichValues {
+        rows: concat!(
+            r#"<row><c><v>1</v></c><c vm="1"/></row>"#,
+            r#"<row r="5"><c r="C5"/><c vm="2"/></row>"#,
+            r#"<row><c vm="1"/></row>"#,
+        )
+        .to_string(),
+        ..RichValues::new(&[PLACED_0, PLACED_1], 0)
+    });
+    assert_eq!(
+        images,
+        [
+            image(0, 1, "placed 0"),
+            image(4, 3, "placed 1"),
+            image(5, 0, "placed 0")
+        ]
+    );
 }
